@@ -22,6 +22,7 @@ def config_dir() -> Path:
     """Папка с settings.yaml и scoring.yaml. Читается при загрузке, чтобы работал CONFIG_DIR из .env."""
     return Path(os.getenv("CONFIG_DIR") or DEFAULT_CONFIG_DIR)
 
+
 KNOWN_SOURCES = ("2gis", "yandex", "osm")
 
 DEFAULT_CATEGORIES = [
@@ -37,6 +38,16 @@ DEFAULT_CATEGORIES = [
     "Гостиница",
     "Недвижимость",
     "Обучение",
+    # Мастера: у многих вместо сайта Instagram, VK или Telegram и запись «в директ»
+    "Маникюр",
+    "Наращивание ресниц",
+    "Брови",
+    "Парикмахер",
+    "Барбершоп",
+    "Косметолог",
+    "Массаж",
+    "Визажист",
+    "Тату",
 ]
 
 
@@ -50,6 +61,8 @@ class Settings:
     search_interval_hours: float = 24
     notify_min_score: int = 75
     parallel_checks: int = 4
+    check_socials: bool = True
+    max_socials_per_run: int = 40
     about_me: str = ""
 
 
@@ -141,6 +154,7 @@ def load_settings(path: Path | None = None) -> Settings:
     settings.companies_per_category = max(1, settings.companies_per_category)
     settings.max_sites_per_run = max(1, settings.max_sites_per_run)
     settings.parallel_checks = max(1, settings.parallel_checks)
+    settings.max_socials_per_run = max(0, settings.max_socials_per_run)
     return settings
 
 

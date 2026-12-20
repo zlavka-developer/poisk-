@@ -1,8 +1,10 @@
 """Lead Finder — Telegram-бот, который ищет клиентов для веб-разработчика.
 
 Берёт компании выбранного города из 2ГИС, Яндекса и OpenStreetMap, открывает их сайты,
-Claude читает текст, а код считает балл от 0 до 100. Горячих клиентов бот сразу присылает
-в Telegram. Компаниям бот не пишет: он готовит черновики, а решает и отправляет человек.
+Claude читает текст, а код считает балл от 0 до 100. У кого сайта нет, а есть Instagram,
+VK или Telegram (часто это мастера: маникюр, ресницы, брови), бот читает шапку профиля и ищет
+«пишите в директ», «запись в лс» и т. п. Горячих клиентов бот сразу присылает в Telegram.
+Компаниям бот не пишет: он готовит черновики, а решает и отправляет человек.
 """
 
 from __future__ import annotations
@@ -33,6 +35,7 @@ from claude_ai import DEFAULT_MODEL, Claude, ClaudeError
 from pipeline import LeadFinder, RunStats
 from settings import KNOWN_SOURCES, ScoringConfig, Settings, clean_list, load_scoring, load_settings
 from site_check import SiteFetcher, make_session
+from social import NETWORK_TITLES, SocialReader, parse_social_url
 from sources import OsmSource, Source, TwoGisSource, YandexSource, is_own_site, normalize_url, site_domain
 from storage import IN_WORK, NEW, REJECTED, Lead, Storage, now
 
@@ -47,13 +50,14 @@ START_TEXT = """\
 1. Беру компании твоего города из 2ГИС, Яндекса и OpenStreetMap.
 2. Открываю их сайты и проверяю: мобильная версия, формы заявок, онлайн-запись, HTTPS, скорость…
 3. Claude читает сайт, а код считает балл от 0 до 100.
-4. Горячих клиентов сразу присылаю сюда: что не так с сайтом и что им предложить.
+4. У кого сайта нет, а есть Instagram, VK или Telegram (часто это мастера: маникюр, ресницы, брови), читаю шапку профиля. «Пишите в директ», «запись в лс», WhatsApp — значит, им нужна онлайн-запись или бот.
+5. Горячих клиентов сразу присылаю сюда: что не так и что им предложить.
 
 Компаниям я не пишу. По кнопке «Отклик» подготовлю 3 черновика, а решаешь и отправляешь ты.
 
 <b>Команды</b>
 /search — найти клиентов сейчас
-/check сайт.ru — проверить один сайт (можно просто прислать ссылку)
+/check сайт.ru — проверить сайт или профиль Instagram, VK, Telegram (можно просто прислать ссылку)
 /leads — лучшие найденные клиенты
 /city Казань — город поиска
 /categories — категории бизнеса
@@ -62,7 +66,7 @@ START_TEXT = """\
 
 BOT_COMMANDS = [
     BotCommand(command="search", description="Найти клиентов сейчас"),
-    BotCommand(command="check", description="Проверить один сайт"),
+    BotCommand(command="check", description="Проверить сайт или профиль"),
     BotCommand(command="leads", description="Лучшие найденные клиенты"),
     BotCommand(command="city", description="Город поиска"),
     BotCommand(command="categories", description="Категории бизнеса"),
@@ -123,8 +127,19 @@ async def send_card(bot: Bot, chat_id: int, lead: Lead) -> None:
 # ---------------------------------------------------------------- поиск
 
 
+def rotate_categories(app: App, settings: Settings) -> tuple[Settings, int]:
+    """Каждый поиск начинается с категории, до которой не дошёл прошлый: так по очереди проверяются все."""
+    categories = settings.categories
+    if not categories:
+        return settings, 0
+    cursor = app.storage.get_setting("category_cursor", 0)
+    start = cursor % len(categories) if isinstance(cursor, int) else 0
+    return replace(settings, categories=categories[start:] + categories[:start]), start
+
+
 async def run_search(app: App, bot: Bot, *, status: Message | None = None, manual: bool = False) -> RunStats | None:
     settings = app.settings()
+    run_settings, start = rotate_categories(app, settings)
     chats = sorted(app.owners())
 
     async def notify(lead: Lead) -> None:
@@ -137,7 +152,7 @@ async def run_search(app: App, bot: Bot, *, status: Message | None = None, manua
                 await status.edit_text(text)
 
     try:
-        stats = await app.finder.run(settings, notify, progress)
+        stats = await app.finder.run(run_settings, notify, progress)
     except asyncio.CancelledError:
         for chat_id in chats:
             with contextlib.suppress(Exception):
@@ -152,6 +167,8 @@ async def run_search(app: App, bot: Bot, *, status: Message | None = None, manua
     finally:
         app.storage.set_setting("last_run", now())
 
+    if settings.categories:
+        app.storage.set_setting("category_cursor", (start + stats.categories_done) % len(settings.categories))
     if status is not None:
         with contextlib.suppress(TelegramBadRequest):
             await status.delete()
@@ -286,7 +303,7 @@ async def cmd_leads(message: Message, app: App) -> None:
     stats = app.storage.stats()
     text = cards.leads_list(app.storage.top_leads(15))
     text += (
-        f"\n\nВсего проверено сайтов: {stats['total']} · 🔥 {stats['hot']} · 🌤 {stats['warm']}"
+        f"\n\nВсего проверено сайтов и профилей: {stats['total']} · 🔥 {stats['hot']} · 🌤 {stats['warm']}"
         f" · ❄️ {stats['cold']} · в работе: {stats['in_work']}"
     )
     await message.answer(text)
@@ -301,14 +318,33 @@ async def cmd_open_lead(message: Message, app: App) -> None:
     await send_card(message.bot, message.chat.id, lead)
 
 
+async def check_profile(message: Message, app: App, url: str, network: str, username: str) -> None:
+    status = await message.answer(f"🔎 Смотрю профиль {NETWORK_TITLES[network]} @{e(username)}…")
+    try:
+        lead = await app.finder.check_social(url, city=app.settings().city)
+    except Exception:
+        log.exception("Не получилось проверить профиль %s", url)
+        await status.edit_text("❌ Не получилось проверить профиль, подробности в логах бота.")
+        return
+    with contextlib.suppress(TelegramBadRequest):
+        await status.delete()
+    await send_card(message.bot, message.chat.id, lead)
+
+
 async def check_url(message: Message, app: App, raw: str) -> None:
     words = raw.split()
     url = normalize_url(words[0]) if words else ""
     if not url:
-        await message.answer("Пришли адрес сайта, например: /check example.ru")
+        await message.answer("Пришли адрес сайта или профиля, например: /check example.ru или /check instagram.com/имя")
+        return
+    if social := parse_social_url(url):
+        await check_profile(message, app, url, *social)
         return
     if not is_own_site(url):
-        await message.answer("Это страница соцсети, справочника или сервиса записи, а не сайт компании.")
+        await message.answer(
+            "Это страница справочника, соцсети или сервиса записи, а не сайт компании. "
+            "Профили Instagram, VK и Telegram присылай ссылкой на сам профиль, например instagram.com/имя"
+        )
         return
     status = await message.answer(f"🔎 Проверяю {e(site_domain(url))}… Обычно это занимает до минуты.")
     try:
@@ -332,7 +368,7 @@ async def cmd_check(message: Message, command: CommandObject, app: App) -> None:
 async def on_text(message: Message, app: App) -> None:
     match = URL_RE.search(message.text or "")
     if not match:
-        await message.answer("Пришли ссылку на сайт — проверю его. Все команды — /help")
+        await message.answer("Пришли ссылку на сайт или профиль Instagram, VK, Telegram — проверю. Все команды — /help")
         return
     await check_url(message, app, match.group(0))
 
@@ -484,7 +520,7 @@ def build_sources(session: aiohttp.ClientSession, settings: Settings) -> tuple[d
         sources["2gis"] = TwoGisSource(session, key)
     if key := os.getenv("YANDEX_API_KEY"):
         sources["yandex"] = YandexSource(session, key)
-    sources["osm"] = OsmSource(session)
+    sources["osm"] = OsmSource(session, socials=settings.check_socials)
     ready = {name: name in sources for name in KNOWN_SOURCES}
     for name in settings.sources:
         if not ready.get(name):
@@ -520,8 +556,14 @@ async def main() -> None:
     site_session = make_session()
     sources, ready = build_sources(api_session, settings)
     claude = Claude(client, os.getenv("CLAUDE_MODEL") or DEFAULT_MODEL)
+    fetcher = SiteFetcher(site_session)
     finder = LeadFinder(
-        storage=storage, fetcher=SiteFetcher(site_session), claude=claude, scoring=scoring, sources=sources
+        storage=storage,
+        fetcher=fetcher,
+        claude=claude,
+        scoring=scoring,
+        sources=sources,
+        social=SocialReader(fetcher),
     )
     app = App(
         storage=storage,

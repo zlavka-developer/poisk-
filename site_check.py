@@ -298,7 +298,9 @@ class SiteFetcher:
         if not ip.is_global:
             raise FetchError("адрес во внутренней сети, такое не открываю")
 
-    async def fetch(self, url: str, *, max_bytes: int = PAGE_LIMIT) -> Page:
+    async def fetch(
+        self, url: str, *, max_bytes: int = PAGE_LIMIT, headers: dict[str, str] | None = None
+    ) -> Page:
         started = time.monotonic()
         verify = True
         redirects: list[str] = []
@@ -307,7 +309,7 @@ class SiteFetcher:
             self._check_target(current)
             try:
                 async with self.session.get(
-                    current, allow_redirects=False, ssl=verify, timeout=self.timeout
+                    current, allow_redirects=False, ssl=verify, timeout=self.timeout, headers=headers
                 ) as resp:
                     location = resp.headers.get("Location")
                     if resp.status in (301, 302, 303, 307, 308) and location:

@@ -86,7 +86,18 @@ async def test_2gis(session):
                             {
                                 "id": "2",
                                 "name": "Без сайта",
-                                "contact_groups": [{"contacts": [{"type": "phone", "text": "+7 1"}]}],
+                                "contact_groups": [
+                                    {
+                                        "contacts": [
+                                            {"type": "phone", "text": "+7 1"},
+                                            {
+                                                "type": "instagram",
+                                                "value": "https://instagram.com/bez_saita",
+                                                "url": "http://link.2gis.ru/1.2/X/webapi/y?https://instagram.com/bez_saita",
+                                            },
+                                        ]
+                                    }
+                                ],
                             },
                         ],
                     },
@@ -128,7 +139,7 @@ async def test_2gis(session):
     assert first.links == {"telegram": "https://t.me/clinic"}
     assert first.rubrics == ["Стоматологические клиники"]
     assert first.city == "Казань" and first.category == "Стоматология" and first.source == "2gis"
-    assert companies[1].website == ""
+    assert companies[1].website == "" and companies[1].links == {"instagram": "https://instagram.com/bez_saita"}
     assert companies[2].website == "https://clinic2.ru"
     assert requests[0]["region_id"] == "21" and requests[0]["q"] == "Стоматология"
     assert requests[0]["type"] == "branch" and "items.contact_groups" in requests[0]["fields"]
@@ -180,6 +191,11 @@ async def test_yandex(session):
                             "url": "http://motor-kzn.ru/",
                             "Phones": [{"type": "phone", "formatted": "+7 (843) 555-55-55"}],
                             "Categories": [{"class": "auto", "name": "Автосервис"}],
+                            "Links": [
+                                {"type": "self", "href": "http://motor-kzn.ru/"},
+                                {"type": "social", "aref": "#instagram", "href": "https://www.instagram.com/motor_kzn/"},
+                                {"type": "social", "aref": "#vkontakte", "href": "https://vk.com/motor_kzn"},
+                            ],
                         },
                     }
                 }
@@ -198,6 +214,7 @@ async def test_yandex(session):
     assert len(companies) == 2
     company = companies[0]
     assert company.website == "http://motor-kzn.ru/"
+    assert company.links == {"instagram": "https://www.instagram.com/motor_kzn/", "vkontakte": "https://vk.com/motor_kzn"}
     assert company.phones == ["+7 (843) 555-55-55"]
     assert company.address == "Казань, ул. Ленина, 5"
     assert company.rubrics == ["Автосервис"]
@@ -235,6 +252,7 @@ async def test_osm(session):
                         },
                     },
                     {"type": "way", "id": 11, "tags": {"name": "Без сайта"}},
+                    {"type": "node", "id": 12, "tags": {"name": "Ногти", "contact:instagram": "nails_kzn;other"}},
                 ]
             }
         )
@@ -253,18 +271,42 @@ async def test_osm(session):
     finally:
         await server.close()
 
-    assert len(companies) == 1
+    assert len(companies) == 2
     company = companies[0]
     assert company.name == "Зубной доктор" and company.website == "https://zub.example"
     assert company.phones == ["+7 843 111-11-11", "+7 843 222-22-22"]
     assert company.address == "улица Баумана 7"
     assert company.links == {"telegram": "https://t.me/zub"}
+    # Мастер без сайта, но с Instagram
+    master = companies[1]
+    assert master.website == "" and master.links == {"instagram": "nails_kzn"}
     query = queries[0]
     assert "area(id:3603000000)->.city;" in query
     assert 'nwr["amenity"="dentist"]["website"](area.city);' in query
+    assert 'nwr["amenity"="dentist"]["contact:instagram"](area.city);' in query
+
+    # check_socials: false — ищем только тех, у кого есть сайт
+    server = await start(app)
+    try:
+        source = OsmSource(
+            session,
+            nominatim_url=str(server.make_url("/search")),
+            overpass_url=str(server.make_url("/api/interpreter")),
+            socials=False,
+        )
+        companies = [c async for c in source.search("Казань", "Маникюр")]
+    finally:
+        await server.close()
+    assert [c.name for c in companies] == ["Зубной доктор"]
+    assert "contact:instagram" not in queries[-1]
+    assert 'nwr["shop"="beauty"]["beauty"~"nail"]["website"](area.city);' in queries[-1]
 
 
 def test_osm_filters():
     assert osm_filters("Автомойка") == ['"amenity"="car_wash"']
     assert osm_filters("Салон красоты")[0] == '"shop"="beauty"'
+    assert osm_filters("Маникюр")[0] == '"shop"="beauty"]["beauty"~"nail"'
+    assert osm_filters("Наращивание ресниц")[0] == '"shop"="beauty"]["beauty"~"lash|brow"'
+    assert osm_filters("Парикмахер") == ['"shop"="hairdresser"']
+    assert osm_filters("Барбершоп")[0] == '"shop"="hairdresser"]["name"~"барбер|barber",i'
     assert osm_filters("Пекарня") == ['"name"~"пекар",i']

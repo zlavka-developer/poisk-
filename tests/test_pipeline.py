@@ -8,6 +8,7 @@ import pipeline
 from claude_ai import ClaudeAuthError, ClaudeError
 from pipeline import LeadFinder
 from settings import Settings, load_scoring
+from social import SocialProfile, parse_social_url, profile_url
 from sources import Company, SourceError
 from storage import Storage
 from tests.fakes import FakeClaude, example_check, good_check
@@ -64,13 +65,14 @@ def no_downloads(monkeypatch):
     monkeypatch.setattr(pipeline, "check_site", fake_check_site)
 
 
-def make_finder(sources, claude=None) -> LeadFinder:
+def make_finder(sources, claude=None, social=None) -> LeadFinder:
     return LeadFinder(
         storage=Storage(":memory:"),
         fetcher=None,
         claude=claude or FakeClaude(),
         scoring=load_scoring(),
         sources=sources,
+        social=social,
     )
 
 
@@ -178,3 +180,124 @@ async def test_check_one_rechecks_known_site():
     assert first.id == again.id and first.tier == "hot"
     assert first.name == "Стоматология «Пример»"  # имя взято у Claude
     assert len(finder.claude.analyzed) == 2
+
+
+# ---------------------------------------------------------------- мастера без сайта
+
+BLOCKED = {"ok": False, "error": "Instagram не показывает профиль без входа в аккаунт"}
+
+
+class FakeReader:
+    """Вместо настоящих соцсетей: что «написано» в профилях, задаёт тест."""
+
+    def __init__(self, profiles: dict[str, dict]):
+        self.profiles = profiles
+        self.urls: list[str] = []
+
+    async def read(self, url):
+        await asyncio.sleep(0)
+        self.urls.append(url)
+        network, username = parse_social_url(url)
+        profile = SocialProfile(network=network, username=username, url=profile_url(network, username))
+        data = self.profiles.get(profile.key, {"ok": False, "error": "профиль не найден"})
+        if data == "boom":
+            raise RuntimeError("страница сломалась")
+        for key, value in data.items():
+            setattr(profile, key, value)
+        return profile
+
+
+class MastersSource:
+    def __init__(self):
+        self.calls: list[str] = []
+
+    async def search(self, city, category):
+        self.calls.append(category)
+        yield Company("Ногти у Анны", "https://instagram.com/nails_kazan", category, city, "list", phones=["+79991234567"])
+        yield Company("Она же в другом справочнике", "", category, city, "list",
+                      links={"instagram": "https://www.instagram.com/Nails_Kazan/"})
+        yield Company("Студия «Лак»", "", category, city, "list",
+                      links={"instagram": "https://instagram.com/closed_lak", "vk": "https://vk.com/lak_studio"})
+        yield Company("Закрытый профиль", "", category, city, "list", links={"instagram": "closed_master"})
+        yield Company("Без сайта", "", category, city, "list")
+        yield Company("Салон с сайтом", "https://salon-1.ru/", category, city, "list")
+
+
+def masters_reader(**extra) -> FakeReader:
+    profiles = {
+        "instagram.com/nails_kazan": {"ok": True, "bio": "Запись в директ 💅", "followers": 2400, "name": "Маникюр"},
+        "instagram.com/closed_lak": BLOCKED,
+        "vk.com/lak_studio": {"ok": True, "bio": "Запись в личные сообщения", "followers": 3512},
+        "instagram.com/closed_master": BLOCKED,
+    }
+    profiles.update(extra)
+    return FakeReader(profiles)
+
+
+async def test_masters_without_site():
+    reader = masters_reader()
+    finder = make_finder({"list": MastersSource()}, social=reader)
+    inbox = Inbox()
+    stats = await finder.run(settings(categories=["Маникюр"], companies_per_category=10), inbox.notify, inbox.report)
+
+    assert stats.socials_checked and (stats.checked, stats.socials, stats.socials_unread) == (1, 3, 1)
+    assert stats.instagram_blocked
+    assert stats.skipped_known == 1  # тот же Instagram из второго справочника
+    assert stats.no_site == 1 and stats.found == 4
+    assert finder.claude.analyzed == ["https://salon-1.ru/"]  # профили Claude не читает
+    assert "профилей без сайта — 3" in inbox.progress[1]
+
+    nails = finder.storage.get_lead_by_domain("instagram.com/nails_kazan")
+    assert nails.kind == "social" and nails.tier == "hot" and nails.name == "Ногти у Анны"
+    assert nails.url == "https://www.instagram.com/nails_kazan/" and nails.booking["method"] == "direct"
+    assert nails.company["phones"] == ["+79991234567"]
+
+    # У студии Instagram закрыт — оценена по VK
+    studio = finder.storage.get_lead_by_domain("vk.com/lak_studio")
+    assert studio.tier == "hot" and studio.profile["network"] == "vk"
+    assert reader.urls.count("https://www.instagram.com/closed_lak/") == 1
+
+    closed = finder.storage.get_lead_by_domain("instagram.com/closed_master")
+    assert closed.tier == "warm" and closed.score < 75
+    assert sorted(lead.domain for lead in inbox.leads) == ["instagram.com/nails_kazan", "salon-1.ru", "vk.com/lak_studio"]
+
+    # Второй поиск: все уже проверены
+    reader.urls.clear()
+    stats = await finder.run(settings(categories=["Маникюр"], companies_per_category=10), inbox.notify)
+    assert (stats.found, stats.skipped_known, stats.no_site) == (0, 5, 1)
+    assert reader.urls == []
+
+
+async def test_profile_limit_and_switch_off():
+    source = MastersSource()
+    reader = masters_reader()
+    finder = make_finder({"list": source}, social=reader)
+    cfg = settings(categories=["Маникюр", "Брови"], max_sites_per_run=1, max_socials_per_run=1)
+    stats = await finder.run(cfg, Inbox().notify)
+    assert (stats.checked, stats.socials) == (1, 1)
+    assert source.calls == ["Маникюр"]
+    assert "max_sites_per_run" in stats.stopped and "max_socials_per_run" in stats.stopped
+
+    # check_socials: false — соцсети не открываются, такие компании считаются «без сайта»
+    reader = masters_reader()
+    finder = make_finder({"list": MastersSource()}, social=reader)
+    stats = await finder.run(settings(categories=["Маникюр"], check_socials=False), Inbox().notify)
+    assert not stats.socials_checked and stats.socials == 0 and stats.no_site == 5
+    assert reader.urls == []
+
+
+async def test_broken_profile_page_does_not_stop_search():
+    finder = make_finder({"list": MastersSource()}, social=masters_reader(**{"instagram.com/nails_kazan": "boom"}))
+    stats = await finder.run(settings(categories=["Маникюр"], companies_per_category=10), Inbox().notify)
+    assert stats.failed == 1 and stats.socials == 2 and stats.checked == 1
+
+
+async def test_check_one_profile():
+    finder = make_finder({}, social=masters_reader())
+    lead = await finder.check_social("instagram.com/Nails_Kazan", "Казань")
+    assert lead.kind == "social" and lead.tier == "hot" and lead.city == "Казань"
+    assert lead.name == "Маникюр"  # имя из профиля
+    again = await finder.check_social("https://www.instagram.com/nails_kazan/?igsh=1")
+    assert again.id == lead.id
+    with pytest.raises(ValueError):
+        await finder.check_social("https://example.ru/")

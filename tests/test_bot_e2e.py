@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import json
+from dataclasses import replace
 
 import pytest
 from aiogram import Bot
@@ -20,7 +21,7 @@ from settings import Settings, load_scoring
 from site_check import SiteFetcher, make_session
 from sources import Company
 from storage import Storage
-from tests.fakes import FakeClaude, bad_site_app, good_site_app
+from tests.fakes import FakeClaude, SocialSite, bad_site_app, good_site_app, social_reader
 
 TOKEN = "123456:TEST-token"
 OWNER, STRANGER = 100, 200
@@ -74,6 +75,13 @@ class FakeSource:
         self.sites = sites
 
     async def search(self, city, category):
+        if category == "Маникюр":  # мастера: вместо сайта — Instagram, VK, Telegram
+            yield Company("Ногти у Анны", "https://www.instagram.com/nails_kazan/", category, city, "fake",
+                          phones=["89991234567"])
+            yield Company("Брови Марии", "", category, city, "fake", links={"telegram": "https://t.me/brovi_kzn"})
+            yield Company("Студия «Лак»", "", category, city, "fake", links={"vk": "https://vk.com/lak_studio"})
+            yield Company("Закрытый профиль", "", category, city, "fake", links={"instagram": "closed_master"})
+            return
         bad, good = self.sites
         yield Company("Стоматология «Пример»", bad, category, city, "fake", phones=["+7 (843) 123-45-67"], address="Пушкина, 1")
         yield Company("Филиал того же сайта", bad + "filial", category, city, "fake")
@@ -85,27 +93,33 @@ class FakeSource:
 @pytest.fixture
 async def world():
     telegram = FakeTelegram()
-    servers = [TestServer(telegram.app()), TestServer(bad_site_app()), TestServer(good_site_app())]
+    social = SocialSite()
+    servers = [TestServer(telegram.app()), TestServer(bad_site_app()), TestServer(good_site_app()), TestServer(social.app())]
     for server in servers:
         await server.start_server()
-    tg_server, bad_server, good_server = servers
+    tg_server, bad_server, good_server, social_server = servers
 
     site_session = make_session(allow_private=True)
     storage = Storage(":memory:")
     claude = FakeClaude()
     sites = [str(bad_server.make_url("/")), str(good_server.make_url("/"))]
+    fetcher = SiteFetcher(site_session, allow_private=True)
     finder = LeadFinder(
         storage=storage,
-        fetcher=SiteFetcher(site_session, allow_private=True),
+        fetcher=fetcher,
         claude=claude,
         scoring=load_scoring(),
         sources={"fake": FakeSource(sites)},
+        social=social_reader(fetcher, social_server),
     )
     app = bot_module.App(
         storage=storage,
         finder=finder,
         claude=claude,
-        base_settings=Settings(city="", categories=["Стоматология"], sources=["fake"], about_me="Я Иван, делаю сайты"),
+        # Соцсети включаются в тестах мастеров, остальные тесты — про сайты
+        base_settings=Settings(
+            city="", categories=["Стоматология"], sources=["fake"], about_me="Я Иван, делаю сайты", check_socials=False
+        ),
         scoring=load_scoring(),
     )
     session = AiohttpSession(api=TelegramAPIServer.from_base(str(tg_server.make_url(""))))
@@ -281,7 +295,7 @@ async def test_search_and_buttons(world):
     await world.say("/search")
     await world.app.search_task
     assert len(world.claude.analyzed) == 2
-    assert "Новых сайтов не нашлось" in world.telegram.texts()[-1]
+    assert "Новых компаний не нашлось" in world.telegram.texts()[-1]
 
 
 async def test_check_one_site(world):
@@ -296,8 +310,8 @@ async def test_check_one_site(world):
     assert "сайт работает без HTTPS" in texts[-1] and "1. Перевод на HTTPS" in texts[-1]
     assert "📞 +7 (843) 123-45-67" in texts[-1]  # номер из ссылки tel: красиво оформлен
 
-    await world.say("/check https://vk.com/clinic")
-    assert "соцсети" in world.telegram.texts()[-1]
+    await world.say("/check https://2gis.ru/kazan/firm/123")
+    assert "не сайт компании" in world.telegram.texts()[-1]
 
     await world.say("/check http://127.0.0.1:9/")
     assert "Сайт не удалось проверить" in world.telegram.texts()[-1]
@@ -375,3 +389,104 @@ async def test_stop_search(world):
     assert not world.app.searching
     assert world.app.storage.get_setting("last_run")
     assert world.claude.analyzed == []
+
+
+MASTER_BUTTONS = ["✉️ Отклик", "📄 Предложение", "🛠 В работу", "📊 Разбор балла", "🙈 Не подходит"]
+
+
+async def test_masters_without_site(world):
+    world.app.base_settings = replace(world.app.base_settings, categories=["Маникюр"], check_socials=True)
+    await world.say("/start")
+    await world.say("/city Казань")
+    world.telegram.clear()
+    await world.say("/search")
+    await world.app.search_task
+
+    cards = [f for f in world.telegram.sent() if "Найден потенциальный клиент" in f["text"]]
+    assert len(cards) == 3  # Instagram, Telegram и VK; закрытый Instagram — только в /leads
+    nails = next(card for card in cards if "Ногти у Анны" in card["text"])
+    text = nails["text"]
+    assert "без сайта, запись через директ" in text
+    assert "<b>Ногти у Анны</b> · Маникюр" in text
+    assert 'instagram.com/nails_kazan</a> · 2,4 тыс. подписчиков' in text
+    assert "📞 +7 (999) 123-45-67" in text and "📍 Казань" in text
+    assert "В шапке профиля" in text and "Запись в директ 💅" in text
+    assert "• запись через директ — клиенты ждут ответа и уходят" in text
+    assert "Запись: через директ" in text and "1. Telegram-бот для записи" in text and "HOT" in text
+    assert buttons(nails["reply_markup"]) == MASTER_BUTTONS
+
+    studio = next(card for card in cards if "Студия «Лак»" in card["text"])["text"]
+    assert "📱 VK" in studio and "запись в личку" in studio
+    assert "📞 +7 (999) 000-11-22" in studio  # номер из описания группы
+    assert any("📱 Telegram" in card["text"] and "Брови Марии" in card["text"] for card in cards)
+    assert world.claude.analyzed == []  # Claude для профилей не нужен
+
+    summary = world.telegram.texts()[-1]
+    assert "Профилей без сайта (Instagram, VK, Telegram): 4, шапку прочитал у 3" in summary
+    assert "Instagram не показал профили без входа" in summary
+    assert "без сайта и соцсетей — 0" in summary
+
+    lead = world.app.storage.get_lead_by_domain("instagram.com/nails_kazan")
+    assert lead.kind == "social" and lead.tier == "hot"
+
+    # Разбор балла: без «оценки сайта»
+    await world.press(f"lead:why:{lead.id}")
+    why = world.telegram.texts()[-1]
+    assert "Своего сайта нет" in why and "Оценка сайта" not in why
+
+    # Отклик: Claude получает шапку профиля и то, как мастер записывает клиентов
+    await world.press(f"lead:reply:{lead.id}")
+    context = world.claude.contexts[-1]
+    assert context["kind"] == "social" and context["booking"]["method"] == "direct"
+    assert "Запись в директ" in context["profile"]["bio"]
+    assert len([t for t in world.telegram.texts() if t.startswith("<b>Вариант")]) == 3
+
+    # Закрытый профиль: тёплый, открыть его можно по ссылке
+    closed = world.app.storage.get_lead_by_domain("instagram.com/closed_master")
+    assert closed.tier == "warm"
+    await world.say(f"/lead_{closed.id}")
+    text = world.telegram.texts()[-1]
+    assert "Шапку профиля прочитать не удалось" in text and "Открой профиль по ссылке сам" in text
+    assert 'href="https://www.instagram.com/closed_master/"' in text
+
+    await world.say("/leads")
+    assert "instagram.com/nails_kazan" in world.telegram.texts()[-1]
+
+
+async def test_check_profile_by_link(world):
+    await world.say("/start")
+    world.telegram.clear()
+    await world.say("/check https://www.instagram.com/online_brows/")
+    texts = world.telegram.texts()
+    assert texts[0] == "🔎 Смотрю профиль Instagram @online_brows…"
+    assert "Брови и ресницы" in texts[-1] and "Запись: онлайн-запись по ссылке" in texts[-1]
+    assert "📞 +7 (999) 000-11-22" in texts[-1]
+
+    # Ссылку можно просто прислать сообщением
+    await world.say("Вот мастер: https://t.me/brovi_kzn посмотри")
+    assert "Брови Казань — Мария" in world.telegram.texts()[-1]
+    assert "запись в личку" in world.telegram.texts()[-1]
+
+    await world.say("/check https://vk.com/clinic")
+    assert "Клиника «Улыбка»" in world.telegram.texts()[-1] and "📱 VK" in world.telegram.texts()[-1]
+
+    await world.say("/check https://www.instagram.com/p/C1x2y3z/")
+    assert "ссылкой на сам профиль" in world.telegram.texts()[-1]
+
+
+async def test_categories_take_turns(world):
+    categories = ["Стоматология", "Маникюр", "Кафе"]
+    world.app.base_settings = replace(world.app.base_settings, categories=categories, max_sites_per_run=1)
+    await world.say("/start")
+    await world.say("/city Казань")
+    await world.say("/search")
+    await world.app.search_task
+    assert world.app.storage.get_setting("category_cursor") == 1  # дошли только до стоматологии
+
+    world.telegram.clear()
+    await world.say("/search")
+    await world.app.search_task
+    edits = [f["text"] for m, f in world.telegram.calls if m == "editMessageText"]
+    assert edits[0] == "🔎 Маникюр: ищу компании в справочниках…"  # продолжили со следующей
+    assert world.app.storage.get_setting("category_cursor") == 0
+    assert "max_sites_per_run" in world.telegram.texts()[-1]

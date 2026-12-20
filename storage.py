@@ -82,9 +82,23 @@ class Lead:
     def company(self) -> dict[str, Any]:
         return self.data.get("company") or {}
 
+    @property
+    def kind(self) -> str:
+        """site — проверяли сайт; social — сайта нет, смотрели профиль в Instagram, VK или Telegram."""
+        return self.data.get("kind") or "site"
+
+    @property
+    def profile(self) -> dict[str, Any]:
+        return self.data.get("profile") or {}
+
+    @property
+    def booking(self) -> dict[str, Any]:
+        return self.data.get("booking") or {}
+
     def context(self) -> dict[str, Any]:
         """Всё, что нужно Claude для отклика и коммерческого предложения."""
         return {
+            "kind": self.kind,
             "name": self.name,
             "category": self.category,
             "city": self.city,
@@ -94,6 +108,8 @@ class Lead:
             "problems": self.problems,
             "offers": self.offers,
             "observations": self.observations,
+            "profile": self.profile,
+            "booking": self.booking,
         }
 
 

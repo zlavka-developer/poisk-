@@ -133,6 +133,22 @@ def site_domain(url: str | None) -> str:
     return f"{host}:{port}" if port and port not in (80, 443) else host
 
 
+_SOCIAL_KINDS = (
+    ("instagram", ("instagram.com", "instagr.am")),
+    ("vkontakte", ("vk.com", "vk.ru", "vkontakte.ru")),
+    ("telegram", ("t.me", "telegram.me")),
+    ("whatsapp", ("wa.me", "whatsapp.com")),
+)
+
+
+def _social_kind(url: str) -> str:
+    domain = site_domain(url)
+    for kind, hosts in _SOCIAL_KINDS:
+        if any(domain == h or domain.endswith("." + h) for h in hosts):
+            return kind
+    return ""
+
+
 def is_own_site(url: str | None) -> bool:
     domain = site_domain(url)
     if not domain:
@@ -205,7 +221,7 @@ def parse_2gis_item(item: dict[str, Any], category: str, city: str) -> Company:
                 if email and email not in emails:
                     emails.append(str(email))
             elif kind in ("telegram", "whatsapp", "vkontakte", "viber", "instagram"):
-                link = contact.get("url") or contact.get("value") or contact.get("text")
+                link = _2gis_website(contact) or contact.get("value") or contact.get("text") or contact.get("url")
                 if link:
                     links.setdefault(kind, str(link))
     rubrics = [r.get("name") for r in item.get("rubrics") or [] if r.get("name")]
@@ -301,6 +317,12 @@ def parse_yandex_feature(feature: dict[str, Any], category: str, city: str) -> C
     meta = props.get("CompanyMetaData") or {}
     phones = [p.get("formatted") for p in meta.get("Phones") or [] if p.get("formatted")]
     rubrics = [c.get("name") for c in meta.get("Categories") or [] if c.get("name")]
+    links: dict[str, str] = {}
+    for link in meta.get("Links") or []:
+        href = str((link or {}).get("href") or "") if isinstance(link, dict) else ""
+        kind = _social_kind(href)
+        if kind:
+            links.setdefault(kind, href)
     return Company(
         name=meta.get("name") or props.get("name") or "",
         website=normalize_url(meta.get("url")),
@@ -309,6 +331,7 @@ def parse_yandex_feature(feature: dict[str, Any], category: str, city: str) -> C
         source="yandex",
         address=meta.get("address") or props.get("description") or "",
         phones=phones,
+        links=links,
         rubrics=rubrics,
         source_id=str(meta.get("id") or ""),
     )
@@ -360,9 +383,21 @@ OSM_TAGS: list[tuple[tuple[str, ...], list[str]]] = [
     (("автомойк", "мойк"), ['"amenity"="car_wash"']),
     (("автосервис", "автомастерск", "шиномонтаж", "ремонт авто", "сто "), ['"shop"="car_repair"', '"shop"="tyres"']),
     (
-        ("салон красоты", "красот", "парикмах", "барбер", "маникюр", "косметолог"),
-        ['"shop"="beauty"', '"shop"="hairdresser"'],
+        ("маникюр", "педикюр", "ногт", "nail"),
+        ['"shop"="beauty"]["beauty"~"nail"', '"shop"="beauty"]["name"~"ногт|маникюр|nail",i'],
     ),
+    (
+        ("ресниц", "бров", "лэш", "лаш", "lash", "brow"),
+        ['"shop"="beauty"]["beauty"~"lash|brow"', '"shop"="beauty"]["name"~"ресниц|бров|lash|brow",i'],
+    ),
+    (("эпиляц", "депиляц", "шугар"), ['"shop"="beauty"]["beauty"~"hair_removal|wax|sugar"']),
+    (("визаж", "макияж"), ['"shop"="beauty"]["name"~"визаж|макияж|make",i']),
+    (("барбер", "barber"), ['"shop"="hairdresser"]["name"~"барбер|barber",i', '"shop"="hairdresser"]["male"="yes"']),
+    (("парикмах",), ['"shop"="hairdresser"']),
+    (("тату", "татуир", "пирсинг", "tattoo"), ['"shop"="tattoo"']),
+    (("массаж", "spa", "спа"), ['"shop"="massage"', '"leisure"="spa"']),
+    (("косметолог",), ['"shop"="beauty"]["beauty"~"cosmetic|skin|face"', '"shop"="beauty"]["name"~"косметолог",i']),
+    (("салон красоты", "красот"), ['"shop"="beauty"', '"shop"="hairdresser"']),
     (("фитнес", "спортзал", "тренажер", "тренажёр", "йог"), ['"leisure"="fitness_centre"', '"sport"="fitness"']),
     (("кафе", "кофейн"), ['"amenity"="cafe"']),
     (("ресторан",), ['"amenity"="restaurant"']),
@@ -406,8 +441,9 @@ def parse_osm_element(element: dict[str, Any], category: str, city: str) -> Comp
     phones = [p.strip() for p in (tags.get("phone") or tags.get("contact:phone") or "").split(";") if p.strip()]
     emails = [e.strip() for e in (tags.get("email") or tags.get("contact:email") or "").split(";") if e.strip()]
     links = {
-        kind: tags[key]
+        kind: tags[key].split(";")[0].strip()
         for kind, key in (
+            ("instagram", "contact:instagram"),
             ("telegram", "contact:telegram"),
             ("whatsapp", "contact:whatsapp"),
             ("vkontakte", "contact:vk"),
@@ -442,12 +478,18 @@ class OsmSource:
         overpass_url: str = "https://overpass-api.de/api/interpreter",
         user_agent: str = "lead-finder-telegram-bot/1.0",
         max_results: int = 300,
+        socials: bool = True,
     ):
         self.session = session
         self.nominatim_url = nominatim_url
         self.overpass_url = overpass_url
         self.headers = {"User-Agent": user_agent}
         self.max_results = max_results
+        # Искать и тех, у кого вместо сайта Instagram, VK или Telegram
+        self.socials = socials
+        self.site_tags = ['"website"', '"contact:website"']
+        if socials:
+            self.site_tags += ['"contact:instagram"', '"contact:vk"', '"contact:telegram"']
         self._areas: dict[str, str] = {}
 
     async def _area(self, city: str) -> str:
@@ -483,7 +525,7 @@ class OsmSource:
         lines = [
             f"nwr[{flt}][{site_tag}]{scope};"
             for flt in filters
-            for site_tag in ('"website"', '"contact:website"')
+            for site_tag in self.site_tags
         ]
         query = f"[out:json][timeout:90];{prefix}({''.join(lines)});out tags {self.max_results};"
         try:
@@ -506,5 +548,5 @@ class OsmSource:
             raise SourceError(f"OpenStreetMap: непонятный ответ ({e})") from e
         for element in data.get("elements") or []:
             company = parse_osm_element(element, category, city)
-            if company.name and company.website:
+            if company.name and (company.website or (self.socials and company.links)):
                 yield company

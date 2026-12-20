@@ -175,6 +175,7 @@ class FakeClaude:
         self.drafts_calls = 0
         self.proposal_calls = 0
         self.about_me: list[str] = []
+        self.contexts: list[dict] = []
 
     async def analyze_site(self, company, check):
         self.analyzed.append(check.final_url)
@@ -185,6 +186,7 @@ class FakeClaude:
     async def outreach_drafts(self, lead, about_me):
         self.drafts_calls += 1
         self.about_me.append(about_me)
+        self.contexts.append(lead)
         return [
             OutreachDraft(approach="Через проблему", text=f"Здравствуйте! Посмотрел сайт {lead['url']} <b>"),
             OutreachDraft(approach="Через выгоду", text="Вариант 2"),
@@ -194,3 +196,135 @@ class FakeClaude:
     async def proposal(self, lead, about_me):
         self.proposal_calls += 1
         return "Коммерческое предложение\n1. Мобильная версия — [стоимость]"
+
+
+# ---------------------------------------------------------------- соцсети мастеров
+
+INSTAGRAM_USERS = {
+    "nails_kazan": {
+        "full_name": "Маникюр Казань | Анна",
+        "biography": "Маникюр • педикюр • гель-лак\nЗапись в директ 💅\nСвободные окошки — в сторис",
+        "edge_followed_by": {"count": 2400},
+        "category_name": "Nail Salon",
+        "is_business_account": True,
+        "bio_links": [],
+        "external_url": None,
+        "business_phone_number": "",
+    },
+    "online_brows": {
+        "full_name": "Брови и ресницы",
+        "biography": "Архитектура бровей, ламинирование ресниц. Онлайн-запись по ссылке 👇",
+        "edge_followed_by": {"count": 800},
+        "category_name": "",
+        "is_business_account": False,
+        "bio_links": [{"url": "https://n123.yclients.com/company/1"}],
+        "external_url": "https://n123.yclients.com/company/1",
+        "business_phone_number": "+79990001122",
+    },
+}
+
+INSTAGRAM_HTML = """<html><head>
+<meta property="og:title" content="Лена Мастер (@html_only) • Instagram photos and videos">
+<meta name="description" content="1,234 Followers, 56 Following, 78 Posts - Лена Мастер (@html_only) on Instagram: &quot;Наращивание ресниц. Запись в лс&quot;">
+</head><body></body></html>"""
+
+VK_PAGES = {
+    "lak_studio": (
+        "Студия маникюра «Лак» | ВКонтакте",
+        "Маникюр и педикюр в центре Казани. Запись в личные сообщения группы или по телефону +7 999 000-11-22",
+        "3 512 подписчиков",
+    ),
+    "clinic": ("Клиника «Улыбка»", "Стоматология. Запись по телефону.", "1 200 подписчиков"),
+}
+
+TELEGRAM_PAGE = """<html><body>
+<div class="tgme_page_title"><span dir="auto">Брови Казань — Мария</span></div>
+<div class="tgme_page_extra">1 024 subscribers</div>
+<div class="tgme_page_description">Оформление и ламинирование бровей ✨<br>Пишите <a href="https://t.me/maria_brows">@maria_brows</a> — подберу время</div>
+</body></html>"""
+
+
+class SocialSite:
+    """Instagram (/ig), VK (/vk) и Telegram (/tg) на одном тестовом сервере."""
+
+    def __init__(self):
+        self.requests: list[str] = []
+
+    def app(self) -> web.Application:
+        app = web.Application(middlewares=[self.log])
+        app.router.add_get("/ig/api/v1/users/web_profile_info/", self.instagram_api)
+        app.router.add_get("/ig/{name}/", self.instagram_page)
+        app.router.add_get("/accounts/login/", self.login)
+        app.router.add_get("/login", self.login)
+        app.router.add_get("/vk/{name}", self.vk)
+        app.router.add_get("/tg/{name}", self.telegram)
+        return app
+
+    @web.middleware
+    async def log(self, request, handler):
+        self.requests.append(request.path_qs)
+        return await handler(request)
+
+    async def instagram_api(self, request):
+        if request.headers.get("X-IG-App-ID") != "936619743392459":
+            return web.json_response({"message": "useragent mismatch", "status": "fail"}, status=400)
+        name = request.query.get("username", "")
+        if name in INSTAGRAM_USERS:
+            return web.json_response({"data": {"user": INSTAGRAM_USERS[name]}, "status": "ok"})
+        if name == "closed_master":
+            raise web.HTTPFound(f"/accounts/login/?next=/{name}/")
+        if name in ("html_only", "generic_wall"):
+            return web.json_response({"message": "Please wait a few minutes", "status": "fail"}, status=401)
+        return web.json_response({"message": "", "status": "fail"}, status=404)
+
+    async def instagram_page(self, request):
+        name = request.match_info["name"]
+        if name == "html_only":
+            return web.Response(text=INSTAGRAM_HTML, content_type="text/html")
+        if name == "generic_wall":  # общая страница входа вместо профиля
+            return web.Response(
+                text='<html><head><meta name="description" content="Create an account or log in to Instagram">'
+                "</head></html>",
+                content_type="text/html",
+            )
+        if name == "closed_master":
+            raise web.HTTPFound(f"/accounts/login/?next=/{name}/")
+        raise web.HTTPNotFound()
+
+    async def login(self, request):
+        return web.Response(text="<html><body>Войдите в аккаунт</body></html>", content_type="text/html")
+
+    async def vk(self, request):
+        name = request.match_info["name"]
+        if name == "closed":
+            raise web.HTTPFound("/login?u=2")
+        if name not in VK_PAGES:
+            raise web.HTTPNotFound()
+        title, description, followers = VK_PAGES[name]
+        return web.Response(
+            text=f"""<html><head><title>{title}</title>
+<meta property="og:title" content="{title}">
+<meta property="og:description" content="{description}">
+</head><body><div class="header">{followers}</div></body></html>""",
+            content_type="text/html",
+        )
+
+    async def telegram(self, request):
+        if request.match_info["name"] == "brovi_kzn":
+            return web.Response(text=TELEGRAM_PAGE, content_type="text/html")
+        return web.Response(text="<html><body><div class='tgme_page_action'>Download</div></body></html>", content_type="text/html")
+
+
+def social_reader(fetcher, server=None, **overrides):
+    """SocialReader, который ходит на тестовый сервер вместо настоящих соцсетей."""
+    from social import SocialReader
+
+    options: dict = {"instagram_pause": 0}
+    if server is not None:
+        options.update(
+            instagram=str(server.make_url("/ig")),
+            vk=str(server.make_url("/vk")),
+            telegram=str(server.make_url("/tg")),
+        )
+    options.update(overrides)
+    return SocialReader(fetcher, **options)

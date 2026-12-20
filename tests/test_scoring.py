@@ -13,7 +13,7 @@ def test_config_from_repo_adds_up_to_100():
     assert sum(CFG.mobile_checks.values()) == 100
     assert (CFG.hot, CFG.warm) == (75, 50)
     settings = load_settings()
-    assert len(settings.categories) == 12 and settings.notify_min_score == 75
+    assert len(settings.categories) == 21 and settings.notify_min_score == 75
 
 
 def test_example_from_video_is_hot():

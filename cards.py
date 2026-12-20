@@ -11,7 +11,7 @@ from aiogram.types import InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from pipeline import RunStats
-from scoring import CRITERIA_TITLES, TIER_TITLES
+from scoring import CRITERIA_TITLES, SOCIAL_BOOKING_TITLES, TIER_TITLES, followers_text
 from settings import Settings
 from storage import IN_WORK, REJECTED, Lead
 
@@ -44,10 +44,81 @@ def pretty_phone(phone: str) -> str:
     return f"+7 ({digits[1:4]}) {digits[4:7]}-{digits[7:9]}-{digits[9:]}"
 
 
-def lead_card(lead: Lead) -> str:
+NETWORK_TITLES = {"instagram": "Instagram", "vk": "VK", "telegram": "Telegram"}
+
+
+def _lead_contacts(lead: Lead, lines: list[str]) -> None:
     company = lead.company
-    observations = lead.observations
     check = lead.data.get("check") or {}
+    phones = company.get("phones") or check.get("phones") or []
+    if not phones and lead.profile.get("phone"):
+        phones = [lead.profile["phone"]]
+    if phones:
+        lines.append(f"📞 {e(pretty_phone(phones[0]))}")
+    address = ", ".join(filter(None, [lead.city, company.get("address")]))
+    if address:
+        lines.append(f"📍 {e(address)}")
+
+
+def _tail(lead: Lead, lines: list[str]) -> None:
+    if lead.problems:
+        lines += ["", "<b>Выявленные проблемы:</b>"] + [f"• {e(p)}" for p in lead.problems[:5]]
+    lines += ["", f"<b>Коммерческий потенциал: {lead.score}/100</b> • {TIER_TITLES.get(lead.tier, '')}"]
+    if lead.offers:
+        lines += ["", "<b>Что предложить:</b>"] + [f"{i}. {e(o)}" for i, o in enumerate(lead.offers[:3], 1)]
+
+
+def _status(lead: Lead, lines: list[str]) -> None:
+    if lead.status == IN_WORK:
+        lines += ["", "✅ <b>В работе</b>"]
+    elif lead.status == REJECTED:
+        lines += ["", "🙈 Не подходит"]
+
+
+def social_card(lead: Lead) -> str:
+    """Карточка компании без сайта: профиль в соцсети и что написано в его шапке."""
+    profile = lead.profile
+    booking = lead.booking
+    network = NETWORK_TITLES.get(profile.get("network"), "соцсеть")
+    promising = lead.tier in ("hot", "warm")
+    method = booking.get("method") or "unknown"
+    if method in ("direct", "messages"):
+        subtitle = "без сайта, запись через директ" if method == "direct" else "без сайта, запись в личку"
+    else:
+        subtitle = f"без сайта, только {network}"
+    title = "Найден потенциальный клиент" if promising else "Профиль проверен"
+    lines = [f"{TIER_EMOJI.get(lead.tier, '')} <b>{title}</b> — {e(subtitle)}", ""]
+    industry = lead.category
+    name_line = f"<b>{e(lead.name)}</b>"
+    if industry and industry.lower() not in lead.name.lower():
+        name_line += f" · {e(industry)}"
+    lines.append(name_line)
+    followers = followers_text(profile.get("followers"))
+    lines.append(
+        f'📱 {network}: <a href="{html.escape(lead.url)}">{e(_display_url(lead.url))}</a>'
+        + (f" · {e(followers)}" if followers else "")
+    )
+    _lead_contacts(lead, lines)
+    bio = "\n".join(" ".join(line.split()) for line in str(profile.get("bio") or "").splitlines() if line.strip())
+    if bio:
+        if len(bio) > 300:
+            bio = bio[:300].rsplit(" ", 1)[0] + "…"
+        lines += ["", "<b>В шапке профиля:</b>", f"<i>{e(bio)}</i>"]
+    elif profile.get("ok"):
+        lines += ["", "Шапка профиля пустая."]
+    else:
+        reason = profile.get("error") or "профиль не открылся"
+        lines += ["", f"Шапку профиля прочитать не удалось: {e(reason)}. Открой профиль по ссылке сам."]
+    lines += ["", f"Запись: {e(SOCIAL_BOOKING_TITLES.get(method, method))}"]
+    _tail(lead, lines)
+    _status(lead, lines)
+    return "\n".join(lines)
+
+
+def lead_card(lead: Lead) -> str:
+    if lead.kind == "social":
+        return social_card(lead)
+    observations = lead.observations
     if lead.tier == "error":
         return (
             f"⚠️ <b>Сайт не удалось проверить</b>\n\n"
@@ -64,29 +135,17 @@ def lead_card(lead: Lead) -> str:
         name_line += f" · {e(industry)}"
     lines.append(name_line)
     lines.append(f'🌐 <a href="{html.escape(lead.url)}">{e(_display_url(lead.url))}</a>')
-    phones = company.get("phones") or check.get("phones") or []
-    if phones:
-        lines.append(f"📞 {e(pretty_phone(phones[0]))}")
-    address = ", ".join(filter(None, [lead.city, company.get("address")]))
-    if address:
-        lines.append(f"📍 {e(address)}")
+    _lead_contacts(lead, lines)
 
     lines += [
         "",
         f"Оценка сайта: <b>{lead.site_score}/100</b>",
         f"Мобильная версия: <b>{lead.mobile_score}/100</b>",
     ]
-    if lead.problems:
-        lines += ["", "<b>Выявленные проблемы:</b>"] + [f"• {e(p)}" for p in lead.problems[:5]]
-    lines += ["", f"<b>Коммерческий потенциал: {lead.score}/100</b> • {TIER_TITLES.get(lead.tier, '')}"]
-    if lead.offers:
-        lines += ["", "<b>Что предложить:</b>"] + [f"{i}. {e(o)}" for i, o in enumerate(lead.offers[:3], 1)]
+    _tail(lead, lines)
     if observations.get("summary"):
         lines += ["", f"<i>{e(observations['summary'])}</i>"]
-    if lead.status == IN_WORK:
-        lines += ["", "✅ <b>В работе</b>"]
-    elif lead.status == REJECTED:
-        lines += ["", "🙈 Не подходит"]
+    _status(lead, lines)
     return "\n".join(lines)
 
 
@@ -118,6 +177,13 @@ def breakdown_text(lead: Lead, hot: int, warm: int) -> str:
         points_text = f"{points:.0f}" if float(points).is_integer() else f"{points:.1f}"
         lines.append(f"<b>{e(CRITERIA_TITLES.get(key, key))}: {points_text}/{item['max']:.0f}</b>")
         lines.append(f"{e(item['reason'])}")
+    if lead.kind == "social":
+        lines += [
+            "",
+            "Своего сайта нет: балл посчитан по профилю в соцсети и данным справочника.",
+            f"{hot}+ — HOT, {warm}+ — WARM. Баллы считает код (scoring.py), Claude здесь не участвует.",
+        ]
+        return "\n".join(lines)
     lines += [
         "",
         f"Оценка сайта {lead.site_score}/100, мобильная версия {lead.mobile_score}/100.",
@@ -187,8 +253,13 @@ def settings_text(settings: Settings, sources_ready: dict[str, bool], model: str
             f"Город: <b>{e(settings.city) if settings.city else 'не задан — /city Казань'}</b>",
             f"Категории ({len(settings.categories)}): {e(', '.join(settings.categories))}",
             f"Источники: {e(sources)}",
-            f"Новых сайтов на категорию: {settings.companies_per_category}, "
-            f"всего за поиск: до {settings.max_sites_per_run}",
+            f"Сайтов за поиск: до {settings.max_sites_per_run}, по {settings.companies_per_category} на категорию",
+            "Компании без сайта (Instagram, VK, Telegram): "
+            + (
+                f"проверяю, до {settings.max_socials_per_run} профилей за поиск"
+                if settings.check_socials
+                else "не проверяю"
+            ),
             f"Присылаю клиентов от {settings.notify_min_score} баллов",
             f"Автопоиск: {interval}",
             f"Модель Claude: {e(model)}",
@@ -205,15 +276,27 @@ def run_summary(city: str, stats: RunStats, notify_min_score: int) -> str:
     lines += [
         "",
         f"Проверено сайтов: {stats.checked}" + (f" (не удалось проверить: {stats.failed})" if stats.failed else ""),
+    ]
+    if stats.socials:
+        read = stats.socials - stats.socials_unread
+        lines.append(f"Профилей без сайта (Instagram, VK, Telegram): {stats.socials}, шапку прочитал у {read}")
+    lines += [
         f"🔥 Горячих: {stats.hot} · 🌤 Тёплых: {stats.warm} · ❄️ Холодных: {stats.cold}",
         f"Прислал карточек: {stats.notified} (от {notify_min_score} баллов)",
-        f"Пропущено: уже проверенных — {stats.skipped_known}, без своего сайта — {stats.no_site}",
+        f"Пропущено: уже проверенных — {stats.skipped_known}, "
+        f"{'без сайта и соцсетей' if stats.socials_checked else 'без своего сайта'} — {stats.no_site}",
     ]
+    if stats.instagram_blocked:
+        lines += [
+            "",
+            "⚠️ Instagram не показал профили без входа в аккаунт, поэтому шапку там прочитать не удалось. "
+            "Такие мастера оценены по справочнику — они в /leads, профиль можно открыть по ссылке.",
+        ]
     if stats.errors:
         lines += ["", "<b>Ошибки:</b>"] + [f"• {e(err)}" for err in stats.errors[:5]]
         if len(stats.errors) > 5:
             lines.append(f"…и ещё {len(stats.errors) - 5}")
     if not stats.found and not stats.stopped:
-        lines += ["", "Новых сайтов не нашлось. Добавь категорий (/categories) или поменяй город (/city)."]
+        lines += ["", "Новых компаний не нашлось. Добавь категорий (/categories) или поменяй город (/city)."]
     lines += ["", "Все найденные клиенты: /leads"]
     return "\n".join(lines)
