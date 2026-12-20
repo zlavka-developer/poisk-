@@ -14,6 +14,7 @@ import logging
 import re
 import socket
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from typing import Any
 from urllib.parse import urljoin, urlsplit, urlunsplit
@@ -643,6 +644,15 @@ def _swap_scheme(url: str) -> str:
     return urlunsplit((scheme, parts.netloc, parts.path, parts.query, parts.fragment))
 
 
+# HTML разбирается по одной странице за раз. Параллельно это не быстрее (Python всё равно
+# выполняет такой код по очереди), а памяти уходит в разы больше — и Railway берёт за неё деньги.
+_PARSER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="html-parser")
+
+
+async def parse_html(html: str, base_url: str) -> PageFacts:
+    return await asyncio.get_running_loop().run_in_executor(_PARSER, analyze_html, html, base_url)
+
+
 def _is_html(page: Page) -> bool:
     content_type = page.content_type.lower()
     if "html" in content_type:
@@ -658,7 +668,7 @@ async def _fetch_text(fetcher: SiteFetcher, url: str) -> PageFacts | None:
         return None
     if page.status >= 400 or not _is_html(page):
         return None
-    return await asyncio.to_thread(analyze_html, page.html, page.url)
+    return await parse_html(page.html, page.url)
 
 
 async def _fetch_robots(fetcher: SiteFetcher, site_url: str) -> bool:
@@ -706,7 +716,7 @@ async def check_site(url: str, fetcher: SiteFetcher) -> SiteCheck:
         check.error = "по ссылке не веб-страница"
         return check
 
-    facts = await asyncio.to_thread(analyze_html, page.html, page.url)
+    facts = await parse_html(page.html, page.url)
     extra_urls = list(dict.fromkeys(u for u in (facts.contact_page, facts.services_page) if u and u != page.url))
     css_urls = [] if facts.media_queries else facts.stylesheets[:2]
     robots, extras, css = await asyncio.gather(

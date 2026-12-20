@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
 import datetime
+import gc
 import logging
 import os
 import re
@@ -127,6 +129,14 @@ async def send_card(bot: Bot, chat_id: int, lead: Lead) -> None:
 # ---------------------------------------------------------------- поиск
 
 
+def release_memory() -> None:
+    """Поиск разбирает много страниц. Потом память уже не нужна, но Python сам не отдаёт её
+    системе, и Railway продолжал бы брать за неё деньги до перезапуска. Отдаём явно."""
+    gc.collect()
+    with contextlib.suppress(OSError, AttributeError):  # не Linux — ничего страшного
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+
+
 def rotate_categories(app: App, settings: Settings) -> tuple[Settings, int]:
     """Каждый поиск начинается с категории, до которой не дошёл прошлый: так по очереди проверяются все."""
     categories = settings.categories
@@ -166,6 +176,7 @@ async def run_search(app: App, bot: Bot, *, status: Message | None = None, manua
         return None
     finally:
         app.storage.set_setting("last_run", now())
+        release_memory()
 
     if settings.categories:
         app.storage.set_setting("category_cursor", (start + stats.categories_done) % len(settings.categories))

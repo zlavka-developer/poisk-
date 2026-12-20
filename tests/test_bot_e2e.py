@@ -490,3 +490,7 @@ async def test_categories_take_turns(world):
     assert edits[0] == "🔎 Маникюр: ищу компании в справочниках…"  # продолжили со следующей
     assert world.app.storage.get_setting("category_cursor") == 0
     assert "max_sites_per_run" in world.telegram.texts()[-1]
+
+
+def test_release_memory_is_safe():
+    bot_module.release_memory()  # на Linux отдаёт память системе, в других системах просто ничего не делает
