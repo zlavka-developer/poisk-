@@ -3,16 +3,20 @@
 - analyze_site: текст сайта + итог проверки → наблюдения (SiteObservations, строгий JSON)
 - outreach_drafts: 3 варианта первого сообщения компании (бот их НЕ отправляет)
 - proposal: текст коммерческого предложения
+
+Этот файл загружается, только если задан доступ к Claude. Без ключа вместо него работает rules.py.
 """
 
 from __future__ import annotations
 
 import logging
 import re
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
 import anthropic
 from pydantic import BaseModel, Field, ValidationError
+
+from analysis import AnalysisError, OutreachDraft, SiteObservations
 
 if TYPE_CHECKING:
     from site_check import SiteCheck
@@ -72,55 +76,18 @@ PROPOSAL_SYSTEM = """\
 """
 
 
-class SiteObservations(BaseModel):
-    company_name: str = Field(description="Название компании так, как оно написано на сайте")
-    industry: str = Field(description="Сфера бизнеса в одно-два слова, например «стоматология»")
-    services: list[str] = Field(description="Основные услуги или товары, до 6 пунктов")
-    booking_method: Literal["online", "form", "messenger", "phone_only", "none", "unknown"] = Field(
-        description=(
-            "Как клиент записывается или заказывает: online — онлайн-запись/бронирование/корзина, "
-            "form — через форму заявки, messenger — через мессенджер, phone_only — только по телефону, "
-            "none — никак, unknown — непонятно"
-        )
-    )
-    booking_relevant: bool = Field(
-        description="Нужна ли в этой сфере онлайн-запись или бронирование (стоматологии и салону — да, юристам и магазину — обычно нет)"
-    )
-    has_clear_cta: bool = Field(description="Есть ли на сайте понятный призыв к действию: записаться, оставить заявку, купить")
-    has_prices: bool = Field(description="Указаны ли цены на услуги или товары")
-    repetitive_requests: bool = Field(
-        description="Получает ли такой бизнес много однотипных обращений: запись, вопросы о ценах и графике, статус заказа"
-    )
-    automation_ideas: list[str] = Field(description="Что можно отдать Telegram-боту в этом бизнесе, до 4 пунктов")
-    business_scale: Literal["small", "medium", "large", "unknown"] = Field(
-        description="Масштаб: small — одна точка или частный мастер, medium — несколько точек или заметная компания, large — крупная сеть"
-    )
-    commercial_potential: Literal["low", "medium", "high"] = Field(
-        description="Насколько вероятно, что компания может и готова заплатить за сайт или бота: средний чек, масштаб, конкуренция в сфере"
-    )
-    site_outdated: bool = Field(description="Есть ли признаки заброшенности: старые даты, акции, новости, устаревший дизайн по описанию")
-    problems: list[str] = Field(description="Проблемы содержания и продаж, которых нет в технической проверке, до 5 пунктов")
-    offers: list[str] = Field(description="3 доработки, которые стоит предложить в первую очередь")
-    contact_person: str = Field(description="Имя руководителя или владельца, если оно есть на сайте, иначе пустая строка")
-    confidence: Literal["low", "medium", "high"] = Field(description="Насколько уверен в выводах: low, если текста мало")
-    summary: str = Field(description="1–2 предложения: чем занимается компания и что главное заметил на сайте")
-
-
-class OutreachDraft(BaseModel):
-    approach: str = Field(description="Подход в 1–3 словах, например «Через проблему»")
-    text: str = Field(description="Готовый текст сообщения")
-
-
 class OutreachDrafts(BaseModel):
     drafts: list[OutreachDraft] = Field(description="Ровно 3 варианта")
 
 
-class ClaudeError(Exception):
+class ClaudeError(AnalysisError):
     """Claude не смог ответить (сеть, лимиты, отказ)."""
 
 
 class ClaudeAuthError(ClaudeError):
     """Неверный ключ ANTHROPIC_API_KEY или нет доступа — дальше пробовать бессмысленно."""
+
+    fatal = True
 
 
 def supports_fallbacks(model: str) -> bool:
@@ -204,9 +171,18 @@ def lead_context(lead: dict[str, Any], about_me: str) -> str:
 
 
 class Claude:
+    name = "Claude"
+
     def __init__(self, client: anthropic.AsyncAnthropic, model: str = DEFAULT_MODEL):
         self.client = client
         self.model = model
+
+    @property
+    def about(self) -> str:
+        return f"Модель Claude: {self.model}"
+
+    async def close(self) -> None:
+        await self.client.close()
 
     def _request_options(self) -> dict[str, Any]:
         if supports_fallbacks(self.model):
@@ -229,7 +205,10 @@ class Claude:
             else:
                 response = await self.client.beta.messages.parse(output_format=output_format, **kwargs)
         except (anthropic.AuthenticationError, anthropic.PermissionDeniedError) as e:
-            raise ClaudeAuthError(f"Claude API не пускает: {e.message}. Проверь ANTHROPIC_API_KEY") from e
+            raise ClaudeAuthError(
+                f"Claude API не пускает: {e.message}. Проверь ANTHROPIC_API_KEY "
+                "(или убери его — бот будет работать по правилам, без Claude)"
+            ) from e
         except anthropic.NotFoundError as e:
             raise ClaudeAuthError(f"Claude API: модель {self.model} не найдена ({e.message})") from e
         except anthropic.RateLimitError as e:
@@ -280,3 +259,11 @@ class Claude:
         if not text:
             raise ClaudeError("Claude не вернул текст предложения")
         return text
+
+
+def connect(model: str = "") -> Claude | None:
+    """Claude, если доступ к нему задан (ключ или вход `ant auth login`), иначе None."""
+    client = anthropic.AsyncAnthropic(max_retries=3)
+    if not (client.api_key or client.auth_token or client.credentials):
+        return None
+    return Claude(client, model or DEFAULT_MODEL)

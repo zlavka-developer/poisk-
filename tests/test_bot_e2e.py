@@ -1,7 +1,11 @@
-"""Сквозной тест: бот общается с поддельным Telegram, проверяет локальные сайты, вместо Claude — заглушка."""
+"""Сквозной тест: бот общается с поддельным Telegram и проверяет локальные сайты.
+
+Вместо Claude — заглушка, а в тестах с пометкой @without_claude — настоящие правила и шаблоны.
+"""
 
 import asyncio
 import contextlib
+import functools
 import json
 from dataclasses import replace
 
@@ -11,12 +15,14 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
 from aiogram.enums import ParseMode
+from aiogram.methods import GetMe
 from aiogram.types import Update
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 import bot as bot_module
 from pipeline import LeadFinder
+from rules import Rules
 from settings import Settings, load_scoring
 from site_check import SiteFetcher, make_session
 from sources import Company
@@ -30,6 +36,7 @@ OWNER, STRANGER = 100, 200
 class FakeTelegram:
     def __init__(self):
         self.calls: list[tuple[str, dict]] = []
+        self.updates: list[dict] = []  # что «написали» боту: отдаём один раз по getUpdates
         self.next_id = 1000
 
     def app(self) -> web.Application:
@@ -56,6 +63,16 @@ class FakeTelegram:
                     },
                 }
             )
+        if method == "getMe":
+            # Настоящий Telegram присылает и все флажки бота, без них aiogram ответ не примет
+            flags = {name: False for name, info in GetMe.__returning__.model_fields.items() if info.is_required()}
+            me = flags | {"id": 123456, "is_bot": True, "first_name": "Lead Finder", "username": "test_bot"}
+            return web.json_response({"ok": True, "result": me})
+        if method == "getUpdates":
+            updates, self.updates = self.updates, []
+            if not updates:
+                await asyncio.sleep(0.05)
+            return web.json_response({"ok": True, "result": updates})
         return web.json_response({"ok": True, "result": True})
 
     def sent(self, chat_id: int = OWNER) -> list[dict]:
@@ -66,6 +83,19 @@ class FakeTelegram:
 
     def clear(self) -> None:
         self.calls.clear()
+
+
+def text_update(number: int, text: str, user: int = OWNER) -> dict:
+    return {
+        "update_id": number,
+        "message": {
+            "message_id": number,
+            "date": 1700000000,
+            "chat": {"id": user, "type": "private"},
+            "from": {"id": user, "is_bot": False, "first_name": "Тест"},
+            "text": text,
+        },
+    }
 
 
 class FakeSource:
@@ -91,7 +121,15 @@ class FakeSource:
 
 
 @pytest.fixture
-async def world():
+def analyst():
+    return FakeClaude()
+
+
+without_claude = pytest.mark.parametrize("analyst", [Rules()], ids=["rules"])
+
+
+@pytest.fixture
+async def world(analyst):
     telegram = FakeTelegram()
     social = SocialSite()
     servers = [TestServer(telegram.app()), TestServer(bad_site_app()), TestServer(good_site_app()), TestServer(social.app())]
@@ -101,13 +139,12 @@ async def world():
 
     site_session = make_session(allow_private=True)
     storage = Storage(":memory:")
-    claude = FakeClaude()
     sites = [str(bad_server.make_url("/")), str(good_server.make_url("/"))]
     fetcher = SiteFetcher(site_session, allow_private=True)
     finder = LeadFinder(
         storage=storage,
         fetcher=fetcher,
-        claude=claude,
+        analyst=analyst,
         scoring=load_scoring(),
         sources={"fake": FakeSource(sites)},
         social=social_reader(fetcher, social_server),
@@ -115,7 +152,7 @@ async def world():
     app = bot_module.App(
         storage=storage,
         finder=finder,
-        claude=claude,
+        analyst=analyst,
         # Соцсети включаются в тестах мастеров, остальные тесты — про сайты
         base_settings=Settings(
             city="", categories=["Стоматология"], sources=["fake"], about_me="Я Иван, делаю сайты", check_socials=False
@@ -130,24 +167,12 @@ async def world():
         pass
 
     w = World()
-    w.telegram, w.app, w.bot, w.dp, w.claude, w.sites = telegram, app, bot, dp, claude, sites
+    w.telegram, w.app, w.bot, w.dp, w.claude, w.sites = telegram, app, bot, dp, analyst, sites
     w.update_id = 0
 
     async def say(text: str, user: int = OWNER) -> None:
         w.update_id += 1
-        update = Update.model_validate(
-            {
-                "update_id": w.update_id,
-                "message": {
-                    "message_id": w.update_id,
-                    "date": 1700000000,
-                    "chat": {"id": user, "type": "private"},
-                    "from": {"id": user, "is_bot": False, "first_name": "Тест"},
-                    "text": text,
-                },
-            },
-            context={"bot": bot},
-        )
+        update = Update.model_validate(text_update(w.update_id, text, user), context={"bot": bot})
         await dp.feed_update(bot, update)
 
     async def press(data: str, user: int = OWNER, message_id: int = 555) -> None:
@@ -490,6 +515,194 @@ async def test_categories_take_turns(world):
     assert edits[0] == "🔎 Маникюр: ищу компании в справочниках…"  # продолжили со следующей
     assert world.app.storage.get_setting("category_cursor") == 0
     assert "max_sites_per_run" in world.telegram.texts()[-1]
+
+
+# ---------------------------------------------------------------- без ключа Claude: правила и шаблоны
+
+
+def draft_texts(world) -> list[str]:
+    """Тексты черновиков из сообщений «Вариант 1», «Вариант 2», «Вариант 3»."""
+    texts = [t for t in world.telegram.texts() if t.startswith("<b>Вариант")]
+    return [t.split("<pre>")[1].removesuffix("</pre>") for t in texts]
+
+
+@without_claude
+async def test_search_and_drafts_without_claude(world):
+    await world.say("/start")
+    await world.say("/city Казань")
+    await world.say("/settings")
+    settings_text = world.telegram.texts()[-1]
+    assert "без Claude, бесплатно" in settings_text and "Письма подписываю: Иван — /about" in settings_text
+
+    world.telegram.clear()
+    await world.say("/search")
+    await world.app.search_task
+    cards = [f for f in world.telegram.sent() if "Найден потенциальный клиент" in f["text"]]
+    assert len(cards) == 1
+    card = cards[0]["text"]
+    assert "HOT" in card and "<b>Стоматология «Пример»</b>" in card
+    assert "• нет meta viewport" in card and "1. Улучшение мобильной версии" in card
+    assert "Проверено сайтов: 2" in world.telegram.texts()[-1] and "Ошибки" not in world.telegram.texts()[-1]
+    good = world.app.storage.get_lead_by_domain(world.sites[1].split("//")[1].rstrip("/"))
+    assert good.tier == "cold" and good.name == "Клиника «Улыбка»"
+
+    # Отклик: шаблон готов сразу, поэтому никаких «⏳ Claude пишет…»
+    lead = world.app.storage.get_lead_by_domain(world.sites[0].split("//")[1].rstrip("/"))
+    world.telegram.clear()
+    await world.press(f"lead:reply:{lead.id}")
+    assert "Черновики отклика" in world.telegram.texts()[0] and "проверь, что всё так и есть" in world.telegram.texts()[0]
+    first = draft_texts(world)
+    assert len(first) == 3 and all("Иван" in text and "[Имя]" not in text for text in first)
+    assert "127.0.0.1" in first[0]
+    assert buttons(world.telegram.sent()[-1]["reply_markup"]) == ["🔄 Другие варианты", "📄 Предложение"]
+
+    # Второй раз — те же тексты из базы, «Другие варианты» — новые
+    world.telegram.clear()
+    await world.press(f"lead:reply:{lead.id}")
+    assert draft_texts(world) == first
+    world.telegram.clear()
+    await world.press(f"lead:reply_new:{lead.id}")
+    second = draft_texts(world)
+    assert all(a != b for a, b in zip(first, second, strict=True))
+
+    # Предложение: шаблон один, поэтому кнопки «Переписать» нет
+    world.telegram.clear()
+    await world.press(f"lead:offer:{lead.id}")
+    texts = world.telegram.texts()
+    assert "Коммерческое предложение для «Стоматология «Пример»»" in texts[0] and "[стоимость]" in texts[-1]
+    assert "Удобная версия для телефона" in texts[-1]
+    assert "reply_markup" not in world.telegram.sent()[-1]
+    assert not any("⏳" in text or "Claude" in text for text in texts)
+
+    await world.press(f"lead:why:{lead.id}")
+    assert "Разбор балла" in world.telegram.texts()[-1] and "Claude" not in world.telegram.texts()[-1]
+
+
+@without_claude
+async def test_masters_without_claude(world):
+    world.app.base_settings = replace(world.app.base_settings, categories=["Маникюр"], check_socials=True)
+    await world.say("/start")
+    await world.say("/city Казань")
+    await world.say("/search")
+    await world.app.search_task
+
+    lead = world.app.storage.get_lead_by_domain("instagram.com/nails_kazan")
+    assert lead.tier == "hot"
+    world.telegram.clear()
+    await world.press(f"lead:reply:{lead.id}")
+    assert "загляни в профиль" in world.telegram.texts()[0]
+    assert "Запись в директ 💅" in draft_texts(world)[0]
+    await world.press(f"lead:offer:{lead.id}")
+    assert "Telegram-бот для записи" in world.telegram.texts()[-1]
+
+    # Шапку закрытого профиля бот не видел — и не пишет, что видел
+    closed = world.app.storage.get_lead_by_domain("instagram.com/closed_master")
+    world.telegram.clear()
+    for action in ("reply", "reply_new", "reply_new", "offer"):
+        await world.press(f"lead:{action}:{closed.id}")
+    assert not any("Вижу" in text or "Из профиля" in text for text in world.telegram.texts())
+
+
+@without_claude
+async def test_check_one_site_without_claude(world):
+    await world.say("/start")
+    await world.say(f"/check {world.sites[1]}")
+    card = world.telegram.texts()[-1]
+    assert "Сайт проверен" in card and "Клиника «Улыбка»" in card and "Оценка сайта: <b>90/100</b>" in card
+
+
+async def test_main_needs_only_telegram_token(monkeypatch, no_claude_access):
+    """Настоящий запуск: ключа Claude нет, только токен Telegram. Бот стартует и отвечает на /start."""
+    monkeypatch.setattr(bot_module, "load_dotenv", lambda: None)  # чтобы не подхватить чужой .env
+    monkeypatch.delenv("ADMIN_IDS", raising=False)
+    monkeypatch.delenv("BOT_TOKEN", raising=False)
+    with pytest.raises(SystemExit, match="BOT_TOKEN"):
+        await bot_module.main()
+
+    telegram = FakeTelegram()
+    telegram.updates = [text_update(1, "/start"), text_update(2, "/settings"), text_update(3, "/start", STRANGER)]
+    server = TestServer(telegram.app())
+    await server.start_server()
+    session = AiohttpSession(api=TelegramAPIServer.from_base(str(server.make_url(""))))
+    monkeypatch.setattr(bot_module, "Bot", functools.partial(Bot, session=session))
+    monkeypatch.setenv("BOT_TOKEN", TOKEN)
+    monkeypatch.setenv("DB_PATH", str(no_claude_access / "data" / "leads.db"))
+
+    main = asyncio.create_task(bot_module.main())
+    async with asyncio.timeout(20):
+        while len([m for m, _ in telegram.calls if m == "sendMessage"]) < 3 and not main.done():
+            await asyncio.sleep(0.02)
+    main.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await main
+    await server.close()
+
+    texts = telegram.texts()
+    assert "Lead Finder" in texts[0] or "Lead Finder" in texts[1]
+    assert any("без Claude, бесплатно" in text for text in texts)
+    assert "только владелец" in telegram.texts(STRANGER)[0]
+    commands = next(f["commands"] for m, f in telegram.calls if m == "setMyCommands")
+    assert [c["command"] for c in json.loads(commands)] == [c.command for c in bot_module.BOT_COMMANDS]
+
+
+# ---------------------------------------------------------------- /about
+
+
+@without_claude
+async def test_about_sets_signature(world):
+    world.app.base_settings = replace(world.app.base_settings, about_me="Делаю сайты")
+    await world.say("/start")
+    assert "/about Меня зовут Иван" in world.telegram.texts()[-1]  # имени нет — бот подсказывает
+    await world.say(f"/check {world.sites[0]}")
+    lead = world.app.storage.top_leads()[0]
+
+    world.telegram.clear()
+    await world.press(f"lead:reply:{lead.id}")
+    await world.press(f"lead:offer:{lead.id}")
+    assert "задай его один раз: /about" in world.telegram.texts()[0]
+    assert all("[Имя]" in text for text in draft_texts(world)) and "[Имя]" in world.telegram.texts()[-1]
+
+    await world.say("/about Меня зовут Олег, делаю <b>сайты</b>. Telegram @oleg_dev")
+    text = world.telegram.texts()[-1]
+    assert text.startswith("Запомнил.") and "<pre>Олег\n@oleg_dev</pre>" in text and "Имени я не нашёл" not in text
+    assert world.app.settings().about_me.startswith("Меня зовут Олег")
+
+    # Старые письма были без имени — бот собирает новые
+    world.telegram.clear()
+    await world.press(f"lead:reply:{lead.id}")
+    await world.press(f"lead:offer:{lead.id}")
+    assert all("Олег" in text and "[Имя]" not in text for text in draft_texts(world))
+    assert world.telegram.texts()[-1].endswith("Олег\n@oleg_dev") and "задай его" not in world.telegram.texts()[0]
+
+    await world.say("/about")
+    text = world.telegram.texts()[-1]
+    assert "&lt;b&gt;сайты&lt;/b&gt;" in text and "Поменять: /about" in text
+    await world.say("/start")
+    assert "Чтобы письма были с твоим именем" not in world.telegram.texts()[-1]
+
+    await world.say("/about " + "очень длинно " * 200)
+    assert "Слишком длинно" in world.telegram.texts()[-1]
+    assert world.app.settings().about_me.startswith("Меня зовут Олег")  # прежний текст на месте
+
+    await world.say("/about сайты и боты")
+    assert "Имени я не нашёл" in world.telegram.texts()[-1]
+    await world.say("/about reset")
+    assert world.app.settings().about_me == "Делаю сайты"
+
+
+async def test_about_is_for_owner_only(world):
+    await world.say("/start")
+    await world.say("/about Меня зовут Чужой", STRANGER)
+    assert "только владелец" in world.telegram.texts(STRANGER)[-1]
+    assert world.app.settings().about_me == "Я Иван, делаю сайты"
+
+
+async def test_about_reaches_claude(world):
+    await world.say("/start")
+    await world.say("/about Меня зовут Олег")
+    await world.say(f"/check {world.sites[0]}")
+    await world.press(f"lead:reply:{world.app.storage.top_leads()[0].id}")
+    assert world.claude.about_me == ["Меня зовут Олег"]
 
 
 def test_release_memory_is_safe():

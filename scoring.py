@@ -13,7 +13,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from claude_ai import SiteObservations
+from analysis import SiteObservations
 from settings import ScoringConfig
 from site_check import SiteCheck
 from social import Booking, SocialProfile
@@ -212,7 +212,7 @@ def score_lead(
     share = {"high": 0.55, "medium": 0.35, "low": 0.1}[obs.commercial_potential]
     share += {"large": 0.25, "medium": 0.25, "small": 0.1, "unknown": 0.1}[obs.business_scale]
     reasons = [
-        f"потенциал по оценке Claude: {LEVEL_TITLES[obs.commercial_potential]}",
+        f"потенциал: {LEVEL_TITLES[obs.commercial_potential]}",
         f"масштаб: {SCALE_TITLES[obs.business_scale]}",
     ]
     if _is_high_value([category, obs.industry], cfg):
@@ -220,7 +220,7 @@ def score_lead(
         reasons.append("сфера с высоким чеком")
     shares["commercial"] = (_clamp(share), ", ".join(reasons))
 
-    # 4. Конкретные проблемы: технические (код) + по содержанию (Claude)
+    # 4. Конкретные проблемы: технические + по содержанию
     found = len(major) + min(len(obs.problems), 3)
     shares["identified_need"] = (_clamp(found / 4), f"найдено проблем: {found}")
 
@@ -250,7 +250,7 @@ def score_lead(
     share += {"high": 0.4, "medium": 0.25, "low": 0.1}[obs.confidence]
     shares["data_confidence"] = (
         _clamp(share),
-        f"текста на сайте: {text_len} символов, уверенность Claude: {CONFIDENCE_TITLES[obs.confidence]}",
+        f"текста на сайте: {text_len} символов, уверенность в выводах: {CONFIDENCE_TITLES[obs.confidence]}",
     )
 
     breakdown: dict[str, dict[str, Any]] = {}
@@ -379,7 +379,7 @@ def score_social(
 
     # 2. Как записываются: «в директ» и «в лс» — лучшая работа для бота
     share = SOCIAL_BOOKING_SHARES.get(booking.method, 0.5)
-    reasons = [f"запись: {SOCIAL_BOOKING_TITLES.get(booking.method, booking.method)}"]
+    reasons = [f"запись: {SOCIAL_BOOKING_TITLES.get(booking.method, booking.method) if profile.ok else 'неизвестно'}"]
     if booking.slots:
         share += 0.15
         reasons.append("свободные окошки публикуют вручную")

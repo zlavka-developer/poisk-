@@ -1,4 +1,4 @@
-"""Поиск целиком: справочники → проверка → Claude → баллы. Сайты не скачиваем — проверку подменяем."""
+"""Поиск целиком: справочники → проверка → разбор → баллы. Сайты не скачиваем — проверку подменяем."""
 
 import asyncio
 
@@ -65,11 +65,11 @@ def no_downloads(monkeypatch):
     monkeypatch.setattr(pipeline, "check_site", fake_check_site)
 
 
-def make_finder(sources, claude=None, social=None) -> LeadFinder:
+def make_finder(sources, analyst=None, social=None) -> LeadFinder:
     return LeadFinder(
         storage=Storage(":memory:"),
         fetcher=None,
-        claude=claude or FakeClaude(),
+        analyst=analyst or FakeClaude(),
         scoring=load_scoring(),
         sources=sources,
         social=social,
@@ -116,7 +116,7 @@ async def test_limits_and_repeat_runs():
     assert stats.skipped_known == 3
     assert stats.found == 5  # cafe-2, dent-1, dent-2, law-0, law-1
     assert not stats.stopped
-    assert len(finder.claude.analyzed) == 8
+    assert len(finder.analyst.analyzed) == 8
 
 
 async def test_cold_site_is_saved_but_not_sent():
@@ -179,7 +179,7 @@ async def test_check_one_rechecks_known_site():
     again = await finder.check_one("https://dent.ru/")
     assert first.id == again.id and first.tier == "hot"
     assert first.name == "Стоматология «Пример»"  # имя взято у Claude
-    assert len(finder.claude.analyzed) == 2
+    assert len(finder.analyst.analyzed) == 2
 
 
 # ---------------------------------------------------------------- мастера без сайта
@@ -244,7 +244,7 @@ async def test_masters_without_site():
     assert stats.instagram_blocked
     assert stats.skipped_known == 1  # тот же Instagram из второго справочника
     assert stats.no_site == 1 and stats.found == 4
-    assert finder.claude.analyzed == ["https://salon-1.ru/"]  # профили Claude не читает
+    assert finder.analyst.analyzed == ["https://salon-1.ru/"]  # профили Claude не читает
     assert "профилей без сайта — 3" in inbox.progress[1]
 
     nails = finder.storage.get_lead_by_domain("instagram.com/nails_kazan")

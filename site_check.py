@@ -2,7 +2,7 @@
 
 Проверки: HTTPS, мобильная версия (meta viewport), формы заявок, призывы к действию,
 контакты, онлайн-запись, мессенджеры, скорость, title/description, robots.txt, аналитика.
-Текст страниц потом читает Claude, а баллы считает scoring.py.
+Текст страниц потом разбирает Claude или, если ключа нет, rules.py, а баллы считает scoring.py.
 """
 
 from __future__ import annotations
@@ -36,7 +36,7 @@ BROWSER_HEADERS = {
 MAX_REDIRECTS = 8
 PAGE_LIMIT = 3_000_000  # больше 3 МБ HTML не читаем
 CSS_LIMIT = 800_000
-MAIN_TEXT_LIMIT = 9000  # сколько символов текста главной отдавать Claude
+MAIN_TEXT_LIMIT = 9000  # сколько символов текста главной отдавать на разбор
 EXTRA_TEXT_LIMIT = 3000  # и сколько — с каждой дополнительной страницы
 MIN_TEXT = 80  # меньше — это заглушка или сайт, который рисуется только JavaScript'ом
 
@@ -590,6 +590,7 @@ class SiteCheck:
     robots_txt: bool = False
     copyright_year: int | None = None
     text: str = ""
+    text_cut: bool = False  # страницы длинные, в text попало только начало
     pages: list[str] = field(default_factory=list)
 
     @property
@@ -735,6 +736,7 @@ async def check_site(url: str, fetcher: SiteFetcher) -> SiteCheck:
     check.pages = [page.url]
 
     texts = [f"[Главная страница: {page.url}]\n{facts.text[:MAIN_TEXT_LIMIT]}"]
+    check.text_cut = len(facts.text) > MAIN_TEXT_LIMIT
     all_facts = [facts]
     for extra_url, extra in zip(extra_urls, extras, strict=True):
         if extra is None:
@@ -742,6 +744,7 @@ async def check_site(url: str, fetcher: SiteFetcher) -> SiteCheck:
         all_facts.append(extra)
         check.pages.append(extra_url)
         texts.append(f"[Страница {extra_url}]\n{extra.text[:EXTRA_TEXT_LIMIT]}")
+        check.text_cut = check.text_cut or len(extra.text) > EXTRA_TEXT_LIMIT
     check.text = "\n\n".join(texts)
 
     for item in all_facts:

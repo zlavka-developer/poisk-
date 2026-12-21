@@ -60,3 +60,17 @@ def test_top_leads_and_stats():
 
     stats = storage.stats()
     assert stats == {"total": 6, "hot": 2, "warm": 2, "cold": 1, "error": 1, "in_work": 1, "rejected": 1}
+
+
+def test_forget_texts():
+    storage = Storage(":memory:")
+    for domain in ("one.ru", "two.ru"):
+        saved = storage.save_lead(lead(domain, "hot", 90))
+        storage.save_drafts(saved.id, [{"approach": "Коротко", "text": "Привет"}])
+        storage.save_proposal(saved.id, "Предложение")
+        storage.set_status(saved.id, IN_WORK)
+    storage.forget_texts()
+    for domain in ("one.ru", "two.ru"):
+        again = storage.get_lead_by_domain(domain)
+        assert (again.drafts, again.proposal) == ([], "")
+        assert (again.score, again.status) == (90, IN_WORK)  # остальное на месте

@@ -1,7 +1,8 @@
-"""Поиск клиентов целиком: справочники → проверка сайтов → Claude → баллы → уведомление.
+"""Поиск клиентов целиком: справочники → проверка сайтов → разбор → баллы → уведомление.
 
+Разбирает сайт Claude (claude_ai.py) или, если ключа нет, код по правилам (rules.py).
 Компании и мастера без своего сайта, но с Instagram, VK или Telegram проверяются отдельно:
-бот читает шапку профиля (social.py) и считает балл кодом (score_social), без Claude.
+бот читает шапку профиля (social.py) и считает балл кодом (score_social) — Claude тут не нужен.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
-from claude_ai import Claude, ClaudeAuthError, ClaudeError
+from analysis import AnalysisError, Analyst
 from scoring import score_lead, score_social
 from settings import ScoringConfig, Settings
 from site_check import SiteFetcher, check_site
@@ -41,7 +42,7 @@ class RunStats:
     socials: int = 0  # профили в соцсетях (компании без сайта), по которым есть балл
     socials_unread: int = 0  # из них шапку профиля прочитать не удалось
     instagram_blocked: bool = False  # Instagram не показал профиль без входа
-    failed: int = 0  # не открылись или Claude не ответил
+    failed: int = 0  # не открылись или не получилось разобрать
     hot: int = 0
     warm: int = 0
     cold: int = 0
@@ -57,20 +58,20 @@ class LeadFinder:
         *,
         storage: Storage,
         fetcher: SiteFetcher,
-        claude: Claude,
+        analyst: Analyst,
         scoring: ScoringConfig,
         sources: dict[str, Source],
         social: SocialReader | None = None,
     ):
         self.storage = storage
         self.fetcher = fetcher
-        self.claude = claude
+        self.analyst = analyst
         self.scoring = scoring
         self.sources = sources
         self.social = social
 
     async def analyze(self, company: Company) -> Lead:
-        """Один сайт: техническая проверка → Claude → баллы. Результат сохраняется в базу."""
+        """Один сайт: техническая проверка → разбор текста → баллы. Результат сохраняется в базу."""
         check = await check_site(company.website, self.fetcher)
         base = {"company": company.to_dict(), "check": check.to_dict()}
         if not check.ok:
@@ -88,7 +89,7 @@ class LeadFinder:
                 )
             )
 
-        observations = await self.claude.analyze_site(company, check)
+        observations = await self.analyst.analyze_site(company, check)
         result = score_lead(
             check,
             observations,
@@ -264,14 +265,14 @@ class LeadFinder:
             async with semaphore:
                 try:
                     lead = await self.analyze(company)
-                except ClaudeAuthError as e:
-                    raise StopRun(str(e)) from e
-                except ClaudeError as e:
+                except AnalysisError as e:
+                    if e.fatal:
+                        raise StopRun(str(e)) from e
                     stats.failed += 1
                     stats.errors.append(f"{company.domain}: {e}")
                     failures += 1
                     if failures >= 3:
-                        raise StopRun(f"Claude не отвечает: {e}") from e
+                        raise StopRun(f"{self.analyst.name} не отвечает: {e}") from e
                     return
                 except Exception:
                     log.exception("Не получилось проверить %s", company.website)

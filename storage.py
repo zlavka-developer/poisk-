@@ -96,7 +96,7 @@ class Lead:
         return self.data.get("booking") or {}
 
     def context(self) -> dict[str, Any]:
-        """Всё, что нужно Claude для отклика и коммерческого предложения."""
+        """Всё, что нужно для отклика и коммерческого предложения."""
         return {
             "kind": self.kind,
             "name": self.name,
@@ -110,6 +110,8 @@ class Lead:
             "observations": self.observations,
             "profile": self.profile,
             "booking": self.booking,
+            "check": self.data.get("check") or {},
+            "drafts": self.drafts,
         }
 
 
@@ -222,6 +224,11 @@ class Storage:
         self.db.execute(
             "UPDATE leads SET proposal = ?, updated_at = ? WHERE id = ?", (text, now(), lead_id)
         )
+        self.db.commit()
+
+    def forget_texts(self) -> None:
+        """Стирает готовые черновики и предложения (сменилась подпись). По кнопке бот соберёт новые."""
+        self.db.execute("UPDATE leads SET drafts = '[]', proposal = ''")
         self.db.commit()
 
     def top_leads(self, limit: int = 10, statuses: tuple[str, ...] = (NEW, IN_WORK)) -> list[Lead]:

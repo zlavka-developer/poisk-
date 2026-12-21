@@ -1,10 +1,13 @@
 """Lead Finder — Telegram-бот, который ищет клиентов для веб-разработчика.
 
 Берёт компании выбранного города из 2ГИС, Яндекса и OpenStreetMap, открывает их сайты,
-Claude читает текст, а код считает балл от 0 до 100. У кого сайта нет, а есть Instagram,
-VK или Telegram (часто это мастера: маникюр, ресницы, брови), бот читает шапку профиля и ищет
+разбирает текст и считает балл от 0 до 100. У кого сайта нет, а есть Instagram, VK или
+Telegram (часто это мастера: маникюр, ресницы, брови), бот читает шапку профиля и ищет
 «пишите в директ», «запись в лс» и т. п. Горячих клиентов бот сразу присылает в Telegram.
 Компаниям бот не пишет: он готовит черновики, а решает и отправляет человек.
+
+Сайты разбирает и черновики пишет Claude, если задан его ключ. Без ключа бот тоже работает:
+сайты разбирает код по правилам (rules.py), а черновики собираются из шаблонов (letters.py).
 """
 
 from __future__ import annotations
@@ -18,10 +21,11 @@ import logging
 import os
 import re
 import sys
+from collections.abc import Awaitable
 from dataclasses import dataclass, field, replace
+from typing import TypeVar
 
 import aiohttp
-import anthropic
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
@@ -32,9 +36,11 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from dotenv import load_dotenv
 
 import cards
+from analysis import AnalysisError, Analyst, claude_configured
 from cards import LeadAction, e
-from claude_ai import DEFAULT_MODEL, Claude, ClaudeError
+from letters import NO_NAME, parse_author
 from pipeline import LeadFinder, RunStats
+from rules import Rules
 from settings import KNOWN_SOURCES, ScoringConfig, Settings, clean_list, load_scoring, load_settings
 from site_check import SiteFetcher, make_session
 from social import NETWORK_TITLES, SocialReader, parse_social_url
@@ -51,7 +57,7 @@ START_TEXT = """\
 Как я работаю:
 1. Беру компании твоего города из 2ГИС, Яндекса и OpenStreetMap.
 2. Открываю их сайты и проверяю: мобильная версия, формы заявок, онлайн-запись, HTTPS, скорость…
-3. Claude читает сайт, а код считает балл от 0 до 100.
+3. Разбираю текст сайта и считаю балл от 0 до 100: чем он выше, тем нужнее компании твоя помощь.
 4. У кого сайта нет, а есть Instagram, VK или Telegram (часто это мастера: маникюр, ресницы, брови), читаю шапку профиля. «Пишите в директ», «запись в лс», WhatsApp — значит, им нужна онлайн-запись или бот.
 5. Горячих клиентов сразу присылаю сюда: что не так и что им предложить.
 
@@ -63,8 +69,12 @@ START_TEXT = """\
 /leads — лучшие найденные клиенты
 /city Казань — город поиска
 /categories — категории бизнеса
+/about — твоё имя и контакты для писем
 /settings — все настройки
 /stop — остановить поиск"""
+
+ABOUT_EXAMPLE = "/about Меня зовут Иван, делаю сайты и Telegram-ботов. Telegram @ivan"
+ABOUT_LIMIT = 1000  # символов: этого хватит, чтобы рассказать о себе
 
 BOT_COMMANDS = [
     BotCommand(command="search", description="Найти клиентов сейчас"),
@@ -72,6 +82,7 @@ BOT_COMMANDS = [
     BotCommand(command="leads", description="Лучшие найденные клиенты"),
     BotCommand(command="city", description="Город поиска"),
     BotCommand(command="categories", description="Категории бизнеса"),
+    BotCommand(command="about", description="Имя и контакты для писем"),
     BotCommand(command="settings", description="Настройки"),
     BotCommand(command="stop", description="Остановить поиск"),
     BotCommand(command="help", description="Как пользоваться ботом"),
@@ -82,7 +93,7 @@ BOT_COMMANDS = [
 class App:
     storage: Storage
     finder: LeadFinder
-    claude: Claude
+    analyst: Analyst
     base_settings: Settings
     scoring: ScoringConfig
     admin_ids: set[int] = field(default_factory=set)
@@ -91,13 +102,15 @@ class App:
     locks: dict[int, asyncio.Lock] = field(default_factory=dict)
 
     def settings(self) -> Settings:
-        """Настройки из settings.yaml, поверх — город и категории, заданные командами."""
+        """Настройки из settings.yaml, поверх — то, что задано командами /city, /categories и /about."""
         city = self.storage.get_setting("city")
         categories = self.storage.get_setting("categories")
+        about_me = self.storage.get_setting("about_me")
         return replace(
             self.base_settings,
             city=self.base_settings.city if city is None else city,
             categories=list(self.base_settings.categories) if categories is None else categories,
+            about_me=self.base_settings.about_me if about_me is None else about_me,
         )
 
     def owners(self) -> set[int]:
@@ -230,9 +243,12 @@ async def cmd_start(message: Message, app: App) -> None:
     if not app.is_owner(user.id):
         await message.answer("Это личный бот для поиска клиентов, пользоваться им может только владелец.")
         return
+    settings = app.settings()
     text = START_TEXT
-    if not app.settings().city:
+    if not settings.city:
         text += "\n\nДля начала укажи город: /city Казань"
+    if not parse_author(settings.about_me).name:
+        text += f"\n\nЧтобы письма были с твоим именем, напиши: {ABOUT_EXAMPLE}"
     await message.answer(text)
 
 
@@ -283,8 +299,27 @@ async def cmd_categories(message: Message, command: CommandObject, app: App) -> 
     await message.answer(f"<b>Категории ({len(new)})</b>: {e(', '.join(new))}")
 
 
+async def cmd_about(message: Message, command: CommandObject, app: App) -> None:
+    """Имя и контакты для писем. Личное хранится в базе бота, а не в файле с настройками в репозитории."""
+    text = (command.args or "").strip()
+    if len(text) > ABOUT_LIMIT:
+        await message.answer(f"Слишком длинно: {len(text)} символов, а нужно до {ABOUT_LIMIT}. Хватит имени, контактов и пары слов о себе.")
+        return
+    if text:
+        app.storage.set_setting("about_me", None if text.lower() == "reset" else text)
+        app.storage.forget_texts()  # в готовых письмах старая подпись
+    author = parse_author(app.settings().about_me)
+    lines = ["Запомнил." if text else f"<b>О тебе</b>\n{e(app.settings().about_me or 'пока ничего не написано')}"]
+    lines.append(f"\nПисьма подпишу так:\n<pre>{e(author.signature)}</pre>")
+    if not author.name:
+        lines.append(f"Имени я не нашёл, поэтому в письмах останется {NO_NAME}.")
+    if not text or not author.name:
+        lines.append(f"Поменять: {ABOUT_EXAMPLE}")
+    await message.answer("\n".join(lines))
+
+
 async def cmd_settings(message: Message, app: App) -> None:
-    await message.answer(cards.settings_text(app.settings(), app.sources_ready, app.claude.model))
+    await message.answer(cards.settings_text(app.settings(), app.sources_ready, app.analyst.about))
 
 
 async def cmd_search(message: Message, bot: Bot, app: App) -> None:
@@ -360,7 +395,7 @@ async def check_url(message: Message, app: App, raw: str) -> None:
     status = await message.answer(f"🔎 Проверяю {e(site_domain(url))}… Обычно это занимает до минуты.")
     try:
         lead = await app.finder.check_one(url, city=app.settings().city)
-    except ClaudeError as err:
+    except AnalysisError as err:
         await status.edit_text(f"😔 Не получилось разобрать сайт: {e(err)}")
         return
     except Exception:
@@ -402,21 +437,35 @@ STATUS_ACTIONS = {
 }
 
 
+T = TypeVar("T")
+
+
+async def wait_for_text(bot: Bot, chat_id: int, app: App, what: str, request: Awaitable[T]) -> T | None:
+    """Пока Claude пишет, в чате висит «⏳ Claude пишет…». Шаблон готов сразу — там сообщение ни к чему."""
+    if not app.analyst.name:
+        return await request
+    status = await bot.send_message(chat_id, f"⏳ {app.analyst.name} пишет {what}…")
+    try:
+        result = await request
+    except AnalysisError as err:
+        await status.edit_text(f"😔 Не получилось написать {what}: {e(err)}")
+        return None
+    with contextlib.suppress(TelegramBadRequest):
+        await status.delete()
+    return result
+
+
 async def send_drafts(bot: Bot, chat_id: int, app: App, lead: Lead, fresh: bool) -> None:
     drafts = lead.drafts
     if fresh or not drafts:
-        status = await bot.send_message(chat_id, "⏳ Claude пишет 3 варианта отклика…")
-        try:
-            result = await app.claude.outreach_drafts(lead.context(), app.settings().about_me)
-        except ClaudeError as err:
-            await status.edit_text(f"😔 Не получилось написать отклик: {e(err)}")
+        request = app.analyst.outreach_drafts(lead.context(), app.settings().about_me)
+        result = await wait_for_text(bot, chat_id, app, "3 варианта отклика", request)
+        if result is None:
             return
         drafts = [draft.model_dump() for draft in result]
         if lead.id is not None:
             app.storage.save_drafts(lead.id, drafts)
-        with contextlib.suppress(TelegramBadRequest):
-            await status.delete()
-    await bot.send_message(chat_id, cards.drafts_intro(lead))
+    await bot.send_message(chat_id, cards.drafts_intro(lead, drafts))
     for number, draft in enumerate(drafts, 1):
         markup = None
         if number == len(drafts) and lead.id is not None:
@@ -430,25 +479,22 @@ async def send_drafts(bot: Bot, chat_id: int, app: App, lead: Lead, fresh: bool)
 async def send_proposal(bot: Bot, chat_id: int, app: App, lead: Lead, fresh: bool) -> None:
     text = lead.proposal
     if fresh or not text:
-        status = await bot.send_message(chat_id, "⏳ Claude пишет коммерческое предложение…")
-        try:
-            text = await app.claude.proposal(lead.context(), app.settings().about_me)
-        except ClaudeError as err:
-            await status.edit_text(f"😔 Не получилось написать предложение: {e(err)}")
+        request = app.analyst.proposal(lead.context(), app.settings().about_me)
+        text = await wait_for_text(bot, chat_id, app, "коммерческое предложение", request)
+        if not text:
             return
         if lead.id is not None:
             app.storage.save_proposal(lead.id, text)
-        with contextlib.suppress(TelegramBadRequest):
-            await status.delete()
     await bot.send_message(
         chat_id,
         f"📄 <b>Коммерческое предложение для «{e(lead.name)}»</b>\n"
-        "Проверь, впиши цены вместо [стоимость] и отправь сам.",
+        "Проверь сроки, впиши цены вместо [стоимость] и отправь сам.",
     )
     parts = cards.split_message(text, 3500)
     for number, part in enumerate(parts, 1):
         markup = None
-        if number == len(parts) and lead.id is not None:
+        # Шаблон предложения один, поэтому переписать его может только Claude
+        if number == len(parts) and lead.id is not None and app.analyst.name:
             kb = InlineKeyboardBuilder()
             kb.button(text="🔄 Переписать", callback_data=LeadAction(action="offer_new", id=lead.id))
             markup = kb.as_markup()
@@ -510,6 +556,7 @@ def build_dispatcher(app: App) -> Dispatcher:
     owner.message.register(cmd_check, Command("check"))
     owner.message.register(cmd_city, Command("city"))
     owner.message.register(cmd_categories, Command("categories"))
+    owner.message.register(cmd_about, Command("about"))
     owner.message.register(cmd_settings, Command("settings"))
     owner.message.register(cmd_leads, Command("leads"))
     owner.message.register(cmd_open_lead, F.text.regexp(r"^/lead_\d+"))
@@ -543,6 +590,17 @@ def parse_admin_ids(raw: str | None) -> set[int]:
     return {int(part) for part in re.split(r"[,\s]+", raw or "") if part.strip().lstrip("-").isdigit()}
 
 
+def choose_analyst() -> Analyst:
+    """Claude, если доступ к нему задан, иначе — правила и шаблоны: проще, зато без ключа и бесплатно."""
+    if claude_configured():
+        # Загружаем только здесь: библиотека anthropic занимает около 50 МБ памяти, без ключа она ни к чему
+        import claude_ai
+
+        if claude := claude_ai.connect(os.getenv("CLAUDE_MODEL") or ""):
+            return claude
+    return Rules()
+
+
 async def main() -> None:
     load_dotenv()
     logging.basicConfig(
@@ -553,25 +611,19 @@ async def main() -> None:
     token = os.getenv("BOT_TOKEN")
     if not token:
         raise SystemExit("Не задан BOT_TOKEN (токен от @BotFather). См. .env.example")
-    client = anthropic.AsyncAnthropic(max_retries=3)
-    if not (client.api_key or client.auth_token or client.credentials):
-        raise SystemExit(
-            "Нет доступа к Claude API: задай ANTHROPIC_API_KEY (ключ с platform.claude.com) "
-            "или войди командой `ant auth login`. См. .env.example"
-        )
 
+    analyst = choose_analyst()
     settings = load_settings()
     scoring = load_scoring()
     storage = Storage(os.getenv("DB_PATH") or "data/leads.db")
     api_session = aiohttp.ClientSession()
     site_session = make_session()
     sources, ready = build_sources(api_session, settings)
-    claude = Claude(client, os.getenv("CLAUDE_MODEL") or DEFAULT_MODEL)
     fetcher = SiteFetcher(site_session)
     finder = LeadFinder(
         storage=storage,
         fetcher=fetcher,
-        claude=claude,
+        analyst=analyst,
         scoring=scoring,
         sources=sources,
         social=SocialReader(fetcher),
@@ -579,7 +631,7 @@ async def main() -> None:
     app = App(
         storage=storage,
         finder=finder,
-        claude=claude,
+        analyst=analyst,
         base_settings=settings,
         scoring=scoring,
         admin_ids=parse_admin_ids(os.getenv("ADMIN_IDS")),
@@ -593,7 +645,7 @@ async def main() -> None:
     scheduler_task = asyncio.create_task(scheduler(app, bot))
     try:
         me = await bot.get_me()
-        log.info("Бот @%s запущен, модель Claude: %s", me.username, claude.model)
+        log.info("Бот @%s запущен. %s", me.username, analyst.about)
         if not app.owners():
             log.info("Владелец ещё не задан: им станет тот, кто первым отправит боту /start")
         await bot.set_my_commands(BOT_COMMANDS)
@@ -605,7 +657,7 @@ async def main() -> None:
             app.search_task.cancel()
         await api_session.close()
         await site_session.close()
-        await claude.client.close()
+        await analyst.close()
         await bot.session.close()
         storage.close()
 

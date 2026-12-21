@@ -6,7 +6,7 @@ import datetime
 
 from aiohttp import web
 
-from claude_ai import OutreachDraft, SiteObservations
+from analysis import OutreachDraft, SiteObservations
 from site_check import SiteCheck
 
 THIS_YEAR = datetime.date.today().year
@@ -168,7 +168,8 @@ GOOD_OBSERVATIONS = dict(
 class FakeClaude:
     """Вместо Claude API: «читает» сайт по его заголовку."""
 
-    model = "fake-claude"
+    name = "Claude"
+    about = "Модель Claude: fake-claude"
 
     def __init__(self):
         self.analyzed: list[str] = []
@@ -196,6 +197,9 @@ class FakeClaude:
     async def proposal(self, lead, about_me):
         self.proposal_calls += 1
         return "Коммерческое предложение\n1. Мобильная версия — [стоимость]"
+
+    async def close(self):
+        pass
 
 
 # ---------------------------------------------------------------- соцсети мастеров

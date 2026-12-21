@@ -10,6 +10,7 @@ from aiogram.filters.callback_data import CallbackData
 from aiogram.types import InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
+from letters import NO_NAME, parse_author
 from pipeline import RunStats
 from scoring import CRITERIA_TITLES, SOCIAL_BOOKING_TITLES, TIER_TITLES, followers_text
 from settings import Settings
@@ -109,7 +110,7 @@ def social_card(lead: Lead) -> str:
     else:
         reason = profile.get("error") or "профиль не открылся"
         lines += ["", f"Шапку профиля прочитать не удалось: {e(reason)}. Открой профиль по ссылке сам."]
-    lines += ["", f"Запись: {e(SOCIAL_BOOKING_TITLES.get(method, method))}"]
+    lines += ["", f"Запись: {e(SOCIAL_BOOKING_TITLES.get(method, method)) if profile.get('ok') else 'неизвестно'}"]
     _tail(lead, lines)
     _status(lead, lines)
     return "\n".join(lines)
@@ -181,23 +182,27 @@ def breakdown_text(lead: Lead, hot: int, warm: int) -> str:
         lines += [
             "",
             "Своего сайта нет: балл посчитан по профилю в соцсети и данным справочника.",
-            f"{hot}+ — HOT, {warm}+ — WARM. Баллы считает код (scoring.py), Claude здесь не участвует.",
+            f"{hot}+ — HOT, {warm}+ — WARM.",
         ]
         return "\n".join(lines)
     lines += [
         "",
         f"Оценка сайта {lead.site_score}/100, мобильная версия {lead.mobile_score}/100.",
-        f"{hot}+ — HOT, {warm}+ — WARM. Claude только описывает сайт, баллы считает код "
-        "по правилам из config/scoring.yaml.",
+        f"{hot}+ — HOT, {warm}+ — WARM. Сколько баллов за что — в config/scoring.yaml.",
     ]
     return "\n".join(lines)
 
 
-def drafts_intro(lead: Lead) -> str:
-    return (
-        f"✉️ <b>Черновики отклика для «{e(lead.name)}»</b>\n"
-        "Бот ничего не отправляет сам: выбери вариант, поправь и отправь компании от себя."
-    )
+def drafts_intro(lead: Lead, drafts: list[dict[str, str]]) -> str:
+    where = "в профиль" if lead.kind == "social" else "на сайт"
+    lines = [
+        f"✉️ <b>Черновики отклика для «{e(lead.name)}»</b>",
+        f"Бот ничего не отправляет сам: загляни {where}, проверь, что всё так и есть, "
+        "выбери вариант, поправь и отправь от себя.",
+    ]
+    if any(NO_NAME in draft.get("text", "") for draft in drafts):
+        lines.append(f"Чтобы вместо {NO_NAME} сразу было твоё имя, задай его один раз: /about")
+    return "\n".join(lines)
 
 
 def draft_text(number: int, draft: dict[str, str]) -> str:
@@ -238,7 +243,7 @@ def leads_list(leads: list[Lead]) -> str:
     return "\n".join(lines)
 
 
-def settings_text(settings: Settings, sources_ready: dict[str, bool], model: str) -> str:
+def settings_text(settings: Settings, sources_ready: dict[str, bool], analyst: str) -> str:
     source_names = {"2gis": "2ГИС", "yandex": "Яндекс", "osm": "OpenStreetMap"}
     sources = ", ".join(
         f"{source_names.get(s, s)}{'' if sources_ready.get(s) else ' (нет ключа — пропускаю)'}"
@@ -247,6 +252,7 @@ def settings_text(settings: Settings, sources_ready: dict[str, bool], model: str
     interval = (
         f"раз в {settings.search_interval_hours:g} ч" if settings.search_interval_hours > 0 else "выключен"
     )
+    author = parse_author(settings.about_me)
     return "\n".join(
         [
             "<b>Настройки</b>",
@@ -262,9 +268,11 @@ def settings_text(settings: Settings, sources_ready: dict[str, bool], model: str
             ),
             f"Присылаю клиентов от {settings.notify_min_score} баллов",
             f"Автопоиск: {interval}",
-            f"Модель Claude: {e(model)}",
+            e(analyst),
+            f"Письма подписываю: {e(', '.join([author.name or NO_NAME, *author.contacts]))} — /about",
             "",
-            "Город и категории меняются командами /city и /categories, остальное — в config/settings.yaml.",
+            "Город, категории и подпись меняются командами /city, /categories и /about, "
+            "остальное — в config/settings.yaml.",
         ]
     )
 
